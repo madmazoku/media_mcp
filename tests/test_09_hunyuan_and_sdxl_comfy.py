@@ -27,6 +27,7 @@ from core.generators import (
     IMAGE_GENERATOR_REGISTRY,
     VIDEO_GENERATOR_REGISTRY,
 )
+from core.generators.base import GenerationResult
 from core import discovery, schema_validator
 
 
@@ -269,21 +270,53 @@ class TestHunyuanAndSdxlComfyGenerators(unittest.TestCase):
         self.assertEqual((sl["inputs"]["batch_index"], sl["inputs"]["length"]), (1, 80))
         self.assertEqual(captured["vfi_core"]["inputs"]["frames"], ["slice_core", 0])
 
-    def test_hunyuan_refuses_latent_prefix(self):
+    def test_hunyuan_missing_prefix_latent_is_refused(self):
         gen = HunyuanVideoGenerator(name="hunyuan")
-        req = VideoRequest(prompt="x", image_path="a.png", prefix_latent_path="p.latent")
+        req = VideoRequest(prompt="x", image_path="a.png", prefix_latent_path="missing.latent")
         res = gen.generate(req)
         self.assertFalse(res.success)
-        self.assertIn("latent-prefix", res.error)
+        self.assertIn("Prefix latent file not found", res.error)
 
-    def test_pipeline_flags_and_validator_ignore_latent_overlap_for_hunyuan(self):
+    def test_hunyuan_latent_prefix_workflow(self):
+        gen = HunyuanVideoGenerator(name="hunyuan")
+        req = VideoRequest(
+            prompt="x", image_path=None, prefix_latent_path="p.latent", prefix_frames=21, core_frames=96,
+            num_frames=117, save_tail=True, tail_frames=3, width=848, height=480, fps=24, model="hy.safetensors",
+        )
+        captured = {}
+
+        def fake_exec(wf, **kwargs):
+            captured["wf"] = wf
+            captured["kwargs"] = kwargs
+            return GenerationResult(success=True, file_path="out.mp4")
+
+        with patch("pathlib.Path.is_file", return_value=True), \
+             patch("core.comfy_client.upload_file_to_comfy", return_value="p.latent"), \
+             patch("core.discovery._locate_comfy_file", return_value=""), \
+             patch.object(gen, "_execute_comfy_workflow", side_effect=fake_exec):
+            res = gen.generate(req)
+        self.assertTrue(res.success)
+        wf = captured["wf"]
+        self.assertNotIn("start_image", wf["hunyuan_i2v"]["inputs"])
+        self.assertNotIn("load_image", wf)
+        self.assertEqual(wf["hunyuan_latent_prefix"]["class_type"], "LTXLatentPrefixToVideo")
+        self.assertEqual(wf["hunyuan_latent_prefix"]["inputs"]["latent"], ["hunyuan_i2v", 2])
+        self.assertEqual(wf["sampler"]["inputs"]["latent_image"], ["hunyuan_latent_prefix", 0])
+        self.assertEqual(wf["hunyuan_adain_latent"]["inputs"]["reference"], ["load_prefix_latent", 0])
+        self.assertEqual(wf["vae_decode"]["inputs"]["samples"], ["hunyuan_adain_latent", 0])
+        self.assertEqual(wf["cut_tail_latent"]["inputs"]["samples"], ["hunyuan_adain_latent", 0])
+        self.assertEqual(wf["slice_core"]["inputs"]["batch_index"], 21)
+
+    def test_pipeline_flags_and_validator_latent_overlap_for_hunyuan(self):
         from core import video_pipeline as vp
         from core.generators.video_generators import WanFastVideoGenerator
-        self.assertFalse(HunyuanVideoGenerator.supports_latent_prefix)
+        self.assertTrue(HunyuanVideoGenerator.supports_latent_prefix)
         self.assertTrue(WanFastVideoGenerator.supports_latent_prefix)
-        scenes = [{"scene_name": "S", "blocks": [{"name": "a", "duration": 4.0, "overlap": 1.0}, {"name": "b", "duration": 5.0}]}]
-        # hunyuan @24fps: block 2 = 1 prefix + 4*30 = 121 <= 129 (the 25-frame latent prefix would give 145 and fail)
+        scenes = [{"scene_name": "S", "blocks": [{"name": "a", "duration": 4.0, "overlap": 1.0}, {"name": "b", "duration": 4.0}]}]
+        # hunyuan @24fps: block 2 = 21-frame latent prefix + 96 core = 117 <= 129
         self.assertEqual(vp.collect_scenario_timing_errors(scenes, "hunyuan", 24), [])
+        scenes[0]["blocks"][1]["duration"] = 5.0  # 21 + 120 = 141 > 129
+        self.assertTrue(vp.collect_scenario_timing_errors(scenes, "hunyuan", 24))
 
     def test_schema_validations(self):
         """Verifies schema validation for both new engines."""

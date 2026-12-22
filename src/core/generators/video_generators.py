@@ -1432,7 +1432,7 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
     default_fps = 24
     max_frames = 129
     native_horizon_frames = 81
-    supports_latent_prefix = False  # no prefix-lock node for HunyuanVideo 1.5: chain through tail images
+    supports_latent_prefix = True  # in-canvas latent prefix (LTXLatentPrefixToVideo is channel-agnostic) + AdaIN
 
     @classmethod
     def resolve_components(
@@ -1536,25 +1536,33 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
         prefix_str = request.run_prefix or f"{timestamp}-{req_hash}"
         out_video_name = request.out_video_name or f"{prefix_str}-hunyuan.mp4"
 
-        if request.prefix_latent_path:
-            return GenerationResult(
-                success=False,
-                error="HunyuanVideo does not support latent-prefix chaining; chain blocks through the tail image (overlap = 0)."
-            )
+        has_prefix_latent = bool(request.prefix_latent_path and Path(str(request.prefix_latent_path)).is_file())
+        if request.prefix_latent_path and not has_prefix_latent:
+            return GenerationResult(success=False, error=f"Prefix latent file not found: {request.prefix_latent_path}")
 
-        # Verify anchor image for I2V
+        # Anchor image for I2V (a latent prefix replaces it as the start state of the block)
         image_path = request.image_path
-        if not image_path or not Path(image_path).is_file():
-            return GenerationResult(success=False, error=f"Anchor image is required for HunyuanVideo I2V generation (got: {image_path})")
-
-        try:
-            uploaded_image_name = comfy_client.upload_file_to_comfy(
-                image_path,
-                run_prefix=prefix_str,
-                suffix="anchor"
-            )
-        except Exception as ex:
-            return GenerationResult(success=False, error=f"Failed to upload anchor image {image_path} to ComfyUI: {ex}")
+        uploaded_image_name = None
+        prefix_latent_name = None
+        if not has_prefix_latent:
+            if not image_path or not Path(image_path).is_file():
+                return GenerationResult(success=False, error=f"Anchor image is required for HunyuanVideo I2V generation (got: {image_path})")
+            try:
+                uploaded_image_name = comfy_client.upload_file_to_comfy(
+                    image_path,
+                    run_prefix=prefix_str,
+                    suffix="anchor"
+                )
+            except Exception as ex:
+                return GenerationResult(success=False, error=f"Failed to upload anchor image {image_path} to ComfyUI: {ex}")
+        else:
+            try:
+                prefix_latent_name = comfy_client.upload_file_to_comfy(
+                    request.prefix_latent_path, custom_filename=Path(request.prefix_latent_path).name,
+                    run_prefix=prefix_str, suffix="prefix"
+                )
+            except Exception as ex:
+                return GenerationResult(success=False, error=f"Failed to upload prefix latent {request.prefix_latent_path} to ComfyUI: {ex}")
 
         # Multipliers
         fps_mult = max(1, int(request.fps_multiplier or 1))
@@ -1584,26 +1592,6 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
                     "vae_name": vae_name
                 }
             },
-            "clip_vision_loader": {
-                "class_type": "CLIPVisionLoader",
-                "inputs": {
-                    "clip_name": clip_vision_name
-                }
-            },
-            "load_image": {
-                "class_type": "LoadImage",
-                "inputs": {
-                    "image": uploaded_image_name
-                }
-            },
-            "clip_vision_encode": {
-                "class_type": "CLIPVisionEncode",
-                "inputs": {
-                    "clip_vision": ["clip_vision_loader", 0],
-                    "image": ["load_image", 0],
-                    "crop": "center"
-                }
-            },
             "positive": {
                 "class_type": "CLIPTextEncode",
                 "inputs": {
@@ -1627,12 +1615,25 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
                     "width": width,
                     "height": height,
                     "length": num_frames,
-                    "batch_size": 1,
-                    "start_image": ["load_image", 0],
-                    "clip_vision_output": ["clip_vision_encode", 0]
+                    "batch_size": 1
                 }
             }
         }
+        if has_prefix_latent:
+            # The block starts from the previous block's tail latent pinned in the canvas (no VAE re-encode)
+            log(f"Configuring IN-CANVAS LATENT PREFIX for Hunyuan (LTXLatentPrefixToVideo + LTXVAdainLatent): {prefix_latent_name}")
+            wf["load_prefix_latent"] = {"class_type": "LoadLatent", "inputs": {"latent": prefix_latent_name}}
+        else:
+            wf.update({
+                "clip_vision_loader": {"class_type": "CLIPVisionLoader", "inputs": {"clip_name": clip_vision_name}},
+                "load_image": {"class_type": "LoadImage", "inputs": {"image": uploaded_image_name}},
+                "clip_vision_encode": {
+                    "class_type": "CLIPVisionEncode",
+                    "inputs": {"clip_vision": ["clip_vision_loader", 0], "image": ["load_image", 0], "crop": "center"}
+                },
+            })
+            wf["hunyuan_i2v"]["inputs"]["start_image"] = ["load_image", 0]
+            wf["hunyuan_i2v"]["inputs"]["clip_vision_output"] = ["clip_vision_encode", 0]
 
         # Dynamic LoRA chaining on UNET
         cur_model = ["unet_loader", 0]
@@ -1664,13 +1665,21 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
             }
         }
 
+        canvas_latent = ["hunyuan_i2v", 2]
+        if has_prefix_latent:
+            wf["hunyuan_latent_prefix"] = {
+                "class_type": "LTXLatentPrefixToVideo",
+                "inputs": {"latent": canvas_latent, "prefix_latent": ["load_prefix_latent", 0], "strength": 1.0}
+            }
+            canvas_latent = ["hunyuan_latent_prefix", 0]
+
         wf["sampler"] = {
             "class_type": "KSampler",
             "inputs": {
                 "model": ["model_sampling", 0],
                 "positive": ["hunyuan_i2v", 0],
                 "negative": ["hunyuan_i2v", 1],
-                "latent_image": ["hunyuan_i2v", 2],
+                "latent_image": canvas_latent,
                 "seed": seed,
                 "steps": steps,
                 "cfg": cfg,
@@ -1680,10 +1689,18 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
             }
         }
 
+        final_latent = ["sampler", 0]
+        if has_prefix_latent:
+            wf["hunyuan_adain_latent"] = {
+                "class_type": "LTXVAdainLatent",
+                "inputs": {"latents": final_latent, "reference": ["load_prefix_latent", 0], "factor": 1.0}
+            }
+            final_latent = ["hunyuan_adain_latent", 0]
+
         wf["vae_decode"] = {
             "class_type": "VAEDecode",
             "inputs": {
-                "samples": ["sampler", 0],
+                "samples": final_latent,
                 "vae": ["vae_loader", 0]
             }
         }
@@ -1758,7 +1775,7 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
             wf["cut_tail_latent"] = {
                 "class_type": "LatentCut",
                 "inputs": {
-                    "samples": ["sampler", 0],
+                    "samples": final_latent,
                     "dim": "t",
                     "index": -int(request.tail_frames),
                     "amount": int(request.tail_frames)
