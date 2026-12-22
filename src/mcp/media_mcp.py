@@ -496,6 +496,15 @@ def _run_session_request(session_id: str, req: Any):
         _CURRENT_SESSION_ID.reset(ctx)
 
 
+class MediaSseServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that stays quiet when a client simply drops the connection (closed tab, player seek)."""
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], _CLIENT_GONE):
+            return
+        super().handle_error(request, client_address)
+
+
 def run_sse_server(host: Optional[str] = None, port: Optional[int] = None):
     global _IS_SSE_MODE
     _IS_SSE_MODE = True
@@ -507,7 +516,7 @@ def run_sse_server(host: Optional[str] = None, port: Optional[int] = None):
             f"WARNING: SSE server binds to non-loopback address '{host}' without 'media_mcp_token'. "
             "Anyone who can reach this port can run generations and read local images. Set 'media_mcp_token' in config.json."
         )
-    server = ThreadingHTTPServer((host, port), MediaSseHandler)
+    server = MediaSseServer((host, port), MediaSseHandler)
     server.daemon_threads = True
     log(f"Media MCP Unified SSE Server listening on http://{host}:{port}/sse")
     log(f"For Open-WebUI URL: http://host.docker.internal:{port}/sse")
