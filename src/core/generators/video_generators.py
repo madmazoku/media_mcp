@@ -1616,8 +1616,8 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
         if request.loras:
             lora_idx = 1
             for lora_entry in request.loras:
-                l_name = lora_entry.get("name", "").strip()
-                l_strength = float(lora_entry.get("strength", 1.0))
+                l_name = str(lora_entry.get("name") or "").strip()
+                l_strength = float(lora_entry.get("strength") if lora_entry.get("strength") is not None else 1.0)
                 if l_name and l_name.lower() not in ("none", "disabled", "false", ""):
                     lora_fn = l_name if l_name.endswith(".safetensors") else f"{l_name}.safetensors"
                     node_key = f"lora_{lora_idx}"
@@ -1666,12 +1666,31 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
         }
 
         video_images_input = ["vae_decode", 0]
+        if fps_mult > 1:
+            wf["vfi_core"] = {
+                "inputs": {
+                    "ckpt_name": "rife47.pth",
+                    "frames": video_images_input,
+                    "clear_cache_after_n_frames": 10,
+                    "multiplier": fps_mult,
+                    "fast_mode": True,
+                    "ensemble": True,
+                    "scale_factor": 1.0,
+                    "dtype": "float32",
+                    "torch_compile": False,
+                    "batch_size": 1
+                },
+                "class_type": "RIFE VFI"
+            }
+            video_images_input = ["vfi_core", 0]
+            log(f"Configured RIFE VFI frame interpolation (Hunyuan): multiplier={fps_mult} ({base_fps}fps -> {final_fps}fps)")
+
         if size_mult != 1.0:
             target_w = snap_to_step(int(width * size_mult), step=self.spatial_stride, default=width)
             target_h = snap_to_step(int(height * size_mult), step=self.spatial_stride, default=height)
             wf["scale_core"] = {
                 "inputs": {
-                    "images": ["vae_decode", 0],
+                    "image": video_images_input,
                     "upscale_method": "lanczos",
                     "width": target_w,
                     "height": target_h,

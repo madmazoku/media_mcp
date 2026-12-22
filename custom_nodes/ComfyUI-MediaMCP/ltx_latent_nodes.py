@@ -89,8 +89,10 @@ class LTXLatentPrefixToVideo:
         if ramp_latents > 0 and k < samples.shape[2]:
             ramp_end = min(k + ramp_latents, samples.shape[2])
             ramp_count = ramp_end - k
-            ramp_vals = torch.linspace(unmasked_val, 1.0, ramp_count + 1, device=device, dtype=torch.float32)
-            noise_mask[:, :, k:ramp_end] = ramp_vals[:ramp_count].view(1, 1, ramp_count, 1, 1)
+            # Strictly interior ramp values: the first frame after the prefix must not stay pinned
+            # to the (empty) canvas (mask 0.0) and the last ramp frame must stay below full noise (1.0).
+            ramp_vals = torch.linspace(unmasked_val, 1.0, ramp_count + 2, device=device, dtype=torch.float32)[1:-1]
+            noise_mask[:, :, k:ramp_end] = ramp_vals.view(1, 1, ramp_count, 1, 1)
 
         out = dict(latent)
         out["samples"] = samples

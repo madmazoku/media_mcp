@@ -194,6 +194,52 @@ class TestHunyuanAndSdxlComfyGenerators(unittest.TestCase):
             self.assertEqual(captured_wf["slice_tail_image"]["inputs"]["batch_index"], 80) # 81 - 1
             self.assertIn("save_tail_image", captured_wf)
 
+    def test_hunyuan_post_processing_multipliers(self):
+        """Verifies RIFE VFI and ImageScale wiring (input name 'image') for Hunyuan multipliers."""
+        gen = HunyuanVideoGenerator(name="hunyuan")
+        req = VideoRequest(
+            prompt="slow pan across a valley",
+            image_path="test_anchor.png",
+            model="hunyuanvideo1.5_720p_i2v_fp16.safetensors",
+            width=848,
+            height=480,
+            num_frames=81,
+            fps=24,
+            fps_multiplier=2,
+            size_multiplier=1.5,
+        )
+
+        captured_wf = {}
+
+        def mock_queue(wf):
+            nonlocal captured_wf
+            captured_wf = wf
+            return True, "test_hunyuan_post_pid"
+
+        def mock_wait(pid, timeout=1800, progress_callback=None):
+            return True, {"outputs": {"save_video": {"videos": [{"filename": "out.mp4", "subfolder": ""}]}}}
+
+        with patch("pathlib.Path.is_file", return_value=True), \
+             patch("core.comfy_client.upload_file_to_comfy", return_value="uploaded_anchor.png"), \
+             patch("core.comfy_client.queue_prompt", side_effect=mock_queue), \
+             patch("core.comfy_client.wait_for_prompt", side_effect=mock_wait), \
+             patch("core.comfy_client.find_comfy_output_file", return_value=""), \
+             patch("core.comfy_client.download_output_file", return_value=b"fake_mp4"), \
+             patch("core.discovery._locate_comfy_file", return_value=""):
+            res = gen.generate(req)
+
+        self.assertTrue(res.success)
+        self.assertEqual(captured_wf["vfi_core"]["class_type"], "RIFE VFI")
+        self.assertEqual(captured_wf["vfi_core"]["inputs"]["frames"], ["vae_decode", 0])
+        self.assertEqual(captured_wf["vfi_core"]["inputs"]["multiplier"], 2)
+        scale = captured_wf["scale_core"]
+        self.assertEqual(scale["class_type"], "ImageScale")
+        self.assertIn("image", scale["inputs"])
+        self.assertNotIn("images", scale["inputs"])
+        self.assertEqual(scale["inputs"]["image"], ["vfi_core", 0])
+        self.assertEqual(captured_wf["create_video"]["inputs"]["images"], ["scale_core", 0])
+        self.assertEqual(captured_wf["create_video"]["inputs"]["fps"], 48)
+
     def test_schema_validations(self):
         """Verifies schema validation for both new engines."""
         # Valid sdxl-comfy payload
