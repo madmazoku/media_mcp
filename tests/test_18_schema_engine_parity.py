@@ -37,6 +37,18 @@ class EngineParityTests(unittest.TestCase):
             enum = _load(f"requests/{name}.json")["properties"]["engine"]["enum"]
             self.assertEqual(sorted(enum), expected, name)
 
+    def test_overlay_defs_are_root_configs_without_required(self):
+        defs = _load("scenario.json")["$defs"]
+        for kind in ("image", "video"):
+            full = json.loads(json.dumps(defs[f"{kind}_root_config"]))
+            self.assertEqual(full.pop("required"), ["engine", "model"])
+            self.assertEqual(full, defs[f"{kind}_root_overlay"], kind)
+
+    def test_partial_overlay_is_accepted_by_the_request_schema(self):
+        from core import schema_validator
+        schema_validator.validate_mcp_args("video_generate", {"scenario_path": "base.json", "video": {"steps": 12}})
+        schema_validator.validate_mcp_args("video_generate", {"scenario_path": "base.json", "image": {"steps": 20}})
+
     def test_every_schema_has_a_consumer(self):
         """No orphan top-level schema: each file is a request/response contract, config or scenario."""
         top = sorted(p.name for p in SCHEMAS.glob("*.json"))
