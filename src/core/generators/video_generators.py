@@ -903,17 +903,20 @@ class WanFullVideoGenerator(BaseWanVideoGenerator):
 
 class LtxVideoGenerator(BaseVideoGenerator):
     """
-    LTX-2.3 22B Video Generator via ComfyUI.
-    Uses 20 steps, CFG 3.0, Distilled LoRA 1.1 (strength 0.2 for full 20-step CFG=3.0 mode, 1.0 for <=10-step CFG=1.0 mode),
-    and LTXVConditioning.
-    Supports pure 5D tail latent prefix conditioning via LTXVAddLatentGuide + LTXVCropGuides + LTXVAdainLatent
-    without intermediate VAEDecode/VAEEncode degradation or t=0 causal slot corruption.
+    LTX-2.3 22B image-to-video via ComfyUI, built after the proven two-pass recipe of the audio_to_video project:
+      pass 1  half resolution, distilled acceleration LoRA (0.7), cfg 1, LTXVScheduler, audio+video latent;
+      upscale LTXVLatentUpsampler x2, start image pinned again (LTXVImgToVideoInplace, strength 0.9);
+      pass 2  refinement with explicit sigmas (gradient_estimation), then VAEDecode.
+    The start image is fitted, lifted to a long edge and compressed with LTXVPreprocess before pinning.
+    Blocks chain through the 1-frame tail image: latent-prefix chaining is not supported.
+    All recipe values are profile defaults in resolve_components() and can be overridden through settings.
     """
 
     engine_id = "ltx"
     family = "ltx"
     temporal_stride = 8
-    spatial_stride = 32
+    spatial_stride = 64  # pass 1 runs at half size on the 32-px latent grid, so the final size is a multiple of 64
+    supports_latent_prefix = False
     default_fps = 24
     max_frames = 385
     native_horizon_frames = 257
@@ -926,13 +929,29 @@ class LtxVideoGenerator(BaseVideoGenerator):
         settings: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         comps = {
-            "text_encoder": "t5xxl_fp16.safetensors",
-            "vae": "ltx-video-vae.safetensors",
+            "text_encoder": "gemma_3_12B_it.safetensors",
+            "text_encoder_projection": "ltx-2-3-22b-text_encoder.safetensors",
+            "vae": "ltx-2-3-22b-VAE.safetensors",
+            "audio_vae": "ltx-2-3-22b-audio_vae.safetensors",
+            "upscaler": "ltx-2.3-spatial-upscaler-x2-1.1.safetensors",
+            "lora_name": "ltx-2.3-22b-distilled-lora-1.1_fro90_ceil72_condsafe.safetensors",
+            "lora_strength": 0.7,
             "steps": 25,
-            "cfg": 3.0,
+            "cfg": 1.0,
+            "sampler": "euler_ancestral",
+            "max_shift": 2.5,
+            "base_shift": 1.0,
+            "terminal": 0.1,
+            "refine_cfg": 1.0,
+            "refine_sampler": "gradient_estimation",
+            "refine_sigmas": "0.909375, 0.725, 0.421875, 0.0",
+            "guide_strength": 0.9,
+            "end_guide_strength": 0.7,
+            "img_compression": 33,
+            "start_image_longer_edge": 1538,
         }
         if settings:
-            for k in ("text_encoder", "vae", "steps", "cfg"):
+            for k in list(comps):
                 if k in settings and settings[k] is not None:
                     comps[k] = settings[k]
         return comps
@@ -957,8 +976,8 @@ class LtxVideoGenerator(BaseVideoGenerator):
         if tensor_keys:
             if any("hunyuan" in k for k in tensor_keys):
                 return False
-            sample_keys = " ".join(tensor_keys[:200]).lower()
-            if "adaln_single" in sample_keys or "patchify_proj" in sample_keys or "scale_shift_table" in sample_keys or ("transformer_blocks.0.attn1" in sample_keys and "caption_projection" in sample_keys):
+            all_keys = " ".join(tensor_keys).lower()
+            if "adaln_single" in all_keys or "patchify_proj" in all_keys or ("transformer_blocks.0.attn1" in all_keys and "caption_projection" in all_keys):
                 return True
         return False
 
@@ -984,14 +1003,21 @@ class LtxVideoGenerator(BaseVideoGenerator):
         return False
 
     def generate(self, request: VideoRequest) -> GenerationResult:
+        comps = self.resolve_components(model_name=str(request.model or ""), settings=self.settings)
         width = self.snap_dim(request.width or self.settings.get("width", 832), default=832)
-        height = self.snap_dim(request.height or self.settings.get("height", 480), default=480)
+        height = self.snap_dim(request.height or self.settings.get("height", 480), default=448)
         fps = request.fps or self.settings.get("fps", 24)
         seed = random.randint(1, 1_000_000_000) if request.seed in (-1, None) else int(request.seed)
-        steps = int(request.steps or self.settings.get("steps", 25))
-        default_cfg = 3.0
-        cfg = float(request.cfg if request.cfg is not None else self.settings.get("cfg", default_cfg))
+        refine_seed = random.randint(1, 1_000_000_000) if request.seed in (-1, None) else int(request.seed) + 1
+        steps = int(request.steps or comps["steps"])
+        cfg = float(request.cfg if request.cfg is not None else comps["cfg"])
         num_frames = request.num_frames
+
+        if request.prefix_latent_path:
+            return GenerationResult(
+                success=False,
+                error="LTX does not support latent-prefix chaining; chain blocks through the tail image (overlap = 0)."
+            )
 
         if request.out_video_name:
             out_video_name = request.out_video_name
@@ -1025,46 +1051,30 @@ class LtxVideoGenerator(BaseVideoGenerator):
         else:
             unet_name = "ltx-2.3-22b-dev-fp8.safetensors"
 
-        log(f"Configuring LTX generator: UNet={unet_name}, CFG={cfg}, steps={steps}")
+        if not (request.image_path and Path(str(request.image_path)).is_file()):
+            return GenerationResult(success=False, error=f"No valid start image provided for LTX video generator: {request.image_path}")
 
-        weight_dtype = str(request.weight_dtype or self.settings.get("weight_dtype") or "default").strip()
-        lora_setting = self.settings.get("lora_strength")
-        if lora_setting is not None:
-            lora_strength = float(lora_setting)
-        else:
-            # Distilled mode (cfg <= 1.5): strength = 0.7 per official audio_to_video / Lightricks benchmark.
-            # Full CFG guidance mode (cfg > 1.5): strength = 0.2.
-            lora_strength = 0.7 if cfg <= 1.5 else 0.2
+        lora_strength = float(comps["lora_strength"])
+        half_w, half_h = width // 2, height // 2  # pass 1 runs at half resolution, the spatial upscaler doubles it
+        log(
+            f"Configuring LTX two-pass generator: UNet={unet_name}, {width}x{height} (pass 1 at {half_w}x{half_h}), "
+            f"cfg={cfg}, steps={steps}, distilled LoRA strength={lora_strength}"
+        )
 
+        img_fn = comfy_client.upload_file_to_comfy(str(request.image_path), run_prefix=prefix_str, suffix="anchor")
         wf: Dict[str, Any] = {
             "unet_loader": {
-                "inputs": {
-                    "unet_name": unet_name,
-                    "weight_dtype": weight_dtype
-                },
+                "inputs": {"unet_name": unet_name, "weight_dtype": str(request.weight_dtype or self.settings.get("weight_dtype") or "default").strip()},
                 "class_type": "UNETLoader"
             },
             "clip_loader": {
-                "inputs": {
-                    "clip_name1": self.settings.get("text_encoder", "gemma_3_12B_it.safetensors"),
-                    "clip_name2": self.settings.get("text_encoder_proj", "ltx-2-3-22b-text_encoder.safetensors"),
-                    "type": "ltxv"
-                },
+                "inputs": {"clip_name1": comps["text_encoder"], "clip_name2": comps["text_encoder_projection"], "type": "ltxv"},
                 "class_type": "DualCLIPLoader"
             },
-            "vae_loader": {
-                "inputs": {
-                    "vae_name": "ltx-2-3-22b-VAE.safetensors"
-                },
-                "class_type": "VAELoader"
-            },
-            "positive_cond": {
-                "inputs": {
-                    "clip": ["clip_loader", 0],
-                    "text": request.prompt
-                },
-                "class_type": "CLIPTextEncode"
-            },
+            "vae_loader": {"inputs": {"vae_name": comps["vae"]}, "class_type": "VAELoader"},
+            "audio_vae_loader": {"inputs": {"vae_name": comps["audio_vae"]}, "class_type": "VAELoader"},
+            "upscaler_loader": {"inputs": {"model_name": comps["upscaler"]}, "class_type": "LatentUpscaleModelLoader"},
+            "positive_cond": {"inputs": {"clip": ["clip_loader", 0], "text": request.prompt}, "class_type": "CLIPTextEncode"},
             "negative_cond": {
                 "inputs": {
                     "clip": ["clip_loader", 0],
@@ -1073,40 +1083,58 @@ class LtxVideoGenerator(BaseVideoGenerator):
                 "class_type": "CLIPTextEncode"
             },
             "ltxv_cond": {
-                "inputs": {
-                    "positive": ["positive_cond", 0],
-                    "negative": ["negative_cond", 0],
-                    "frame_rate": float(fps)
-                },
+                "inputs": {"positive": ["positive_cond", 0], "negative": ["negative_cond", 0], "frame_rate": float(fps)},
                 "class_type": "LTXVConditioning"
             },
-            "empty_latent": {
+            # Start image: fit to the target frame, lift to a long edge, compress like LTX training data, pin in place
+            "start_image": {"inputs": {"image": img_fn, "upload": "image"}, "class_type": "LoadImage"},
+            "start_fit": {
                 "inputs": {
-                    "width": width,
-                    "height": height,
-                    "length": num_frames,
-                    "batch_size": 1
+                    "resize_type": "scale dimensions",
+                    "resize_type.width": width,
+                    "resize_type.height": height,
+                    "resize_type.crop": "center",
+                    "scale_method": "lanczos",
+                    "input": ["start_image", 0]
                 },
+                "class_type": "ResizeImageMaskNode"
+            },
+            "start_long_edge": {
+                "inputs": {"longer_edge": int(comps["start_image_longer_edge"]), "images": ["start_fit", 0]},
+                "class_type": "ResizeImagesByLongerEdge"
+            },
+            "preprocess_image": {
+                "inputs": {"img_compression": int(comps["img_compression"]), "image": ["start_long_edge", 0]},
+                "class_type": "LTXVPreprocess"
+            },
+            "empty_latent": {
+                "inputs": {"width": half_w, "height": half_h, "length": num_frames, "batch_size": 1},
                 "class_type": "EmptyLTXVLatentVideo"
+            },
+            "empty_audio": {
+                "inputs": {"frames_number": num_frames, "frame_rate": int(round(fps)), "batch_size": 1, "audio_vae": ["audio_vae_loader", 0]},
+                "class_type": "LTXVEmptyLatentAudio"
+            },
+            "start_inplace_1": {
+                "inputs": {
+                    "strength": float(comps["guide_strength"]),
+                    "bypass": False,
+                    "vae": ["vae_loader", 0],
+                    "image": ["preprocess_image", 0],
+                    "latent": ["empty_latent", 0]
+                },
+                "class_type": "LTXVImgToVideoInplace"
             }
         }
 
+        # Distilled acceleration LoRA first, then user LoRAs; both passes share the same patched model
+        guider_model = ["unet_loader", 0]
         if lora_strength > 0:
             wf["lora_loader"] = {
-                "inputs": {
-                    "model": ["unet_loader", 0],
-                    "lora_name": str(self.settings.get("lora_name") or "ltx-2.3-22b-distilled-lora-1.1_fro90_ceil72_condsafe.safetensors"),
-                    "strength_model": lora_strength
-                },
+                "inputs": {"model": guider_model, "lora_name": comps["lora_name"], "strength_model": lora_strength},
                 "class_type": "LoraLoaderModelOnly"
             }
             guider_model = ["lora_loader", 0]
-            log(f"LTX base LoRA enabled: strength={lora_strength}")
-        else:
-            guider_model = ["unet_loader", 0]
-            log("LTX base LoRA disabled (strength=0)")
-
-        # Chain user-specified LoRAs onto guider_model
         loras_list: List[Dict[str, Any]] = request.loras if request.loras is not None else (self.settings.get("loras") or [])
         for idx, lora_entry in enumerate(loras_list):
             if not isinstance(lora_entry, dict):
@@ -1114,198 +1142,112 @@ class LtxVideoGenerator(BaseVideoGenerator):
             l_name = str(lora_entry.get("name") or "").strip()
             l_strength = get_lora_strength(lora_entry, 0.8)
             if l_name and l_name.lower() not in ("none", "disabled", "false", ""):
-                lora_fn = normalize_lora_name(l_name)
                 u_key = f"user_lora_{idx}"
                 wf[u_key] = {
-                    "inputs": {
-                        "model": guider_model,
-                        "lora_name": lora_fn,
-                        "strength_model": l_strength
-                    },
+                    "inputs": {"model": guider_model, "lora_name": normalize_lora_name(l_name), "strength_model": l_strength},
                     "class_type": "LoraLoaderModelOnly"
                 }
                 guider_model = [u_key, 0]
 
-        # Conditioning Setup: Pure 5D Latent Prefix via LTXVAddLatentGuide/LTXVCropGuides/LTXVAdainLatent vs Image-to-Video
         active_positive = ["ltxv_cond", 0]
         active_negative = ["ltxv_cond", 1]
-        scheduler_latent_node = ["empty_latent", 0]
-        latent_for_decode = ["sampler", 0]
-        has_guides = False
-        has_prefix_latent = False
+        pass1_video = ["start_inplace_1", 0]
+
+        # Optional end keyframe (pass 1 only; guide tokens are cropped before the refinement pass)
         has_end_image = bool(request.end_image_path and Path(str(request.end_image_path)).is_file())
-
-        if request.prefix_latent_path and Path(request.prefix_latent_path).is_file():
-            pref_filename = Path(request.prefix_latent_path).name
-            prefix_fn = comfy_client.upload_file_to_comfy(
-                request.prefix_latent_path,
-                custom_filename=pref_filename,
-                run_prefix=prefix_str,
-                suffix="prefix"
-            )
-
-            log(f"Configuring IN-CANVAS 5D LATENT PREFIX for LTX via LTXLatentPrefixToVideo + LTXVAdainLatent: {prefix_fn}")
-            wf["load_prefix_latent"] = {
-                "inputs": {"latent": prefix_fn},
-                "class_type": "LoadLatent"
-            }
-            wf["ltx_latent_prefix"] = {
-                "inputs": {
-                    "latent": ["empty_latent", 0],
-                    "prefix_latent": ["load_prefix_latent", 0],
-                    "strength": 1.0
-                },
-                "class_type": "LTXLatentPrefixToVideo"
-            }
-            active_positive = ["ltxv_cond", 0]
-            active_negative = ["ltxv_cond", 1]
-            active_latent_node = ["ltx_latent_prefix", 0]
-            scheduler_latent_node = ["empty_latent", 0]
-            has_guides = False
-            has_prefix_latent = True
-        elif request.image_path and Path(str(request.image_path)).is_file():
-            img_fn = comfy_client.upload_file_to_comfy(
-                str(request.image_path),
-                run_prefix=prefix_str,
-                suffix="anchor"
-            )
-            log(f"Configuring LTX start_image guide (frame_idx=0, strength=0.7): {img_fn}")
-            wf["start_image"] = {"inputs": {"image": img_fn, "upload": "image"}, "class_type": "LoadImage"}
-            wf["preprocess_image"] = {
-                "inputs": {
-                    "image": ["start_image", 0],
-                    "img_compression": 25
-                },
-                "class_type": "LTXVPreprocess"
-            }
-            wf["ltx_start_guide"] = {
-                "inputs": {
-                    "positive": active_positive,
-                    "negative": active_negative,
-                    "vae": ["vae_loader", 0],
-                    "latent": ["empty_latent", 0],
-                    "image": ["preprocess_image", 0],
-                    "frame_idx": 0,
-                    "strength": 0.7
-                },
-                "class_type": "LTXVAddGuide"
-            }
-            active_positive = ["ltx_start_guide", 0]
-            active_negative = ["ltx_start_guide", 1]
-            active_latent_node = ["ltx_start_guide", 2]
-            scheduler_latent_node = ["empty_latent", 0]
-            has_guides = True
-        else:
-            raise ValueError(f"No valid start input provided for LTX video generator: {request.image_path}")
-
         if has_end_image:
-            end_img_fn = comfy_client.upload_file_to_comfy(
-                str(request.end_image_path),
-                run_prefix=prefix_str,
-                suffix="end"
-            )
-            log(f"Configuring LTX end_image guide (frame_idx=-1, strength=0.7): {end_img_fn}")
+            end_img_fn = comfy_client.upload_file_to_comfy(str(request.end_image_path), run_prefix=prefix_str, suffix="end")
             wf["end_image"] = {"inputs": {"image": end_img_fn, "upload": "image"}, "class_type": "LoadImage"}
             wf["preprocess_end_image"] = {
-                "inputs": {
-                    "image": ["end_image", 0],
-                    "img_compression": 25
-                },
+                "inputs": {"img_compression": int(comps["img_compression"]), "image": ["end_image", 0]},
                 "class_type": "LTXVPreprocess"
             }
             wf["ltx_end_guide"] = {
                 "inputs": {
-                    "positive": active_positive,
-                    "negative": active_negative,
-                    "vae": ["vae_loader", 0],
-                    "latent": active_latent_node,
-                    "image": ["preprocess_end_image", 0],
-                    "frame_idx": -1,
-                    "strength": 0.7
+                    "positive": active_positive, "negative": active_negative, "vae": ["vae_loader", 0],
+                    "latent": pass1_video, "image": ["preprocess_end_image", 0],
+                    "frame_idx": -1, "strength": float(comps["end_guide_strength"])
                 },
                 "class_type": "LTXVAddGuide"
             }
             active_positive = ["ltx_end_guide", 0]
             active_negative = ["ltx_end_guide", 1]
-            active_latent_node = ["ltx_end_guide", 2]
-            has_guides = True
+            pass1_video = ["ltx_end_guide", 2]
+            log(f"Configured LTX end_image guide (frame_idx=-1, strength={comps['end_guide_strength']})")
 
-        current_latent = ["sampler", 0]
-        if has_guides:
-            wf["ltx_crop_guides"] = {
-                "inputs": {
-                    "positive": active_positive,
-                    "negative": active_negative,
-                    "latent": current_latent
-                },
-                "class_type": "LTXVCropGuides"
-            }
-            current_latent = ["ltx_crop_guides", 2]
-
-        if has_prefix_latent:
-            wf["ltx_adain_latent"] = {
-                "inputs": {
-                    "latents": current_latent,
-                    "reference": ["load_prefix_latent", 0],
-                    "factor": 1.0
-                },
-                "class_type": "LTXVAdainLatent"
-            }
-            latent_for_decode = ["ltx_adain_latent", 0]
-        else:
-            latent_for_decode = current_latent
-
-        default_sampler = "euler_ancestral"
-        actual_sampler = str(getattr(request, "sampler", None) or self.settings.get("sampler") or default_sampler).strip()
-
+        sampler_name = str(request.sampler or comps["sampler"]).strip()
         wf.update({
-            "guider": {
-                "inputs": {
-                    "model": guider_model,
-                    "positive": active_positive,
-                    "negative": active_negative,
-                    "cfg": cfg
-                },
+            "concat_pass1": {
+                "inputs": {"video_latent": pass1_video, "audio_latent": ["empty_audio", 0]},
+                "class_type": "LTXVConcatAVLatent"
+            },
+            "guider_pass1": {
+                "inputs": {"model": guider_model, "positive": active_positive, "negative": active_negative, "cfg": cfg},
                 "class_type": "CFGGuider"
             },
-            "noise": {
-                "inputs": {
-                    "noise_seed": seed
-                },
-                "class_type": "RandomNoise"
-            },
-            "sampler_select": {
-                "inputs": {
-                    "sampler_name": actual_sampler
-                },
-                "class_type": "KSamplerSelect"
-            },
-            "scheduler": {
+            "noise_pass1": {"inputs": {"noise_seed": seed}, "class_type": "RandomNoise"},
+            "sampler_select_pass1": {"inputs": {"sampler_name": sampler_name}, "class_type": "KSamplerSelect"},
+            "scheduler_pass1": {
                 "inputs": {
                     "steps": steps,
-                    "max_shift": 2.05,
-                    "base_shift": 0.95,
+                    "max_shift": float(comps["max_shift"]),
+                    "base_shift": float(comps["base_shift"]),
                     "stretch": True,
-                    "terminal": 0.1,
-                    "latent": scheduler_latent_node
+                    "terminal": float(comps["terminal"]),
+                    "latent": ["concat_pass1", 0]
                 },
                 "class_type": "LTXVScheduler"
             },
-            "sampler": {
+            "sampler_pass1": {
                 "inputs": {
-                    "noise": ["noise", 0],
-                    "guider": ["guider", 0],
-                    "sampler": ["sampler_select", 0],
-                    "sigmas": ["scheduler", 0],
-                    "latent_image": active_latent_node
+                    "noise": ["noise_pass1", 0], "guider": ["guider_pass1", 0], "sampler": ["sampler_select_pass1", 0],
+                    "sigmas": ["scheduler_pass1", 0], "latent_image": ["concat_pass1", 0]
                 },
                 "class_type": "SamplerCustomAdvanced"
             },
-            "vae_decode": {
+            "separate_pass1": {"inputs": {"av_latent": ["sampler_pass1", 0]}, "class_type": "LTXVSeparateAVLatent"},
+            "crop_guides": {
+                "inputs": {"positive": active_positive, "negative": active_negative, "latent": ["separate_pass1", 0]},
+                "class_type": "LTXVCropGuides"
+            },
+            "latent_upsampler": {
+                "inputs": {"samples": ["crop_guides", 2], "upscale_model": ["upscaler_loader", 0], "vae": ["vae_loader", 0]},
+                "class_type": "LTXVLatentUpsampler"
+            },
+            "start_inplace_2": {
                 "inputs": {
-                    "samples": latent_for_decode,
-                    "vae": ["vae_loader", 0]
+                    "strength": float(comps["guide_strength"]),
+                    "bypass": False,
+                    "vae": ["vae_loader", 0],
+                    "image": ["start_long_edge", 0],
+                    "latent": ["latent_upsampler", 0]
                 },
+                "class_type": "LTXVImgToVideoInplace"
+            },
+            "concat_pass2": {
+                "inputs": {"video_latent": ["start_inplace_2", 0], "audio_latent": ["separate_pass1", 1]},
+                "class_type": "LTXVConcatAVLatent"
+            },
+            "guider_pass2": {
+                "inputs": {
+                    "model": guider_model, "positive": ["crop_guides", 0], "negative": ["crop_guides", 1],
+                    "cfg": float(comps["refine_cfg"])
+                },
+                "class_type": "CFGGuider"
+            },
+            "noise_pass2": {"inputs": {"noise_seed": refine_seed}, "class_type": "RandomNoise"},
+            "sampler_select_pass2": {"inputs": {"sampler_name": str(comps["refine_sampler"])}, "class_type": "KSamplerSelect"},
+            "sigmas_pass2": {"inputs": {"sigmas": str(comps["refine_sigmas"])}, "class_type": "ManualSigmas"},
+            "sampler_pass2": {
+                "inputs": {
+                    "noise": ["noise_pass2", 0], "guider": ["guider_pass2", 0], "sampler": ["sampler_select_pass2", 0],
+                    "sigmas": ["sigmas_pass2", 0], "latent_image": ["concat_pass2", 0]
+                },
+                "class_type": "SamplerCustomAdvanced"
+            },
+            "separate_pass2": {"inputs": {"av_latent": ["sampler_pass2", 0]}, "class_type": "LTXVSeparateAVLatent"},
+            "vae_decode": {
+                "inputs": {"samples": ["separate_pass2", 0], "vae": ["vae_loader", 0]},
                 "class_type": "VAEDecode"
             }
         })
@@ -1383,25 +1325,6 @@ class LtxVideoGenerator(BaseVideoGenerator):
             }
         })
 
-        if request.save_tail and request.tail_frames > 0:
-            wf["cut_tail_latent"] = {
-                "inputs": {
-                    "samples": latent_for_decode,
-                    "dim": "t",
-                    "index": -int(request.tail_frames),
-                    "amount": int(request.tail_frames)
-                },
-                "class_type": "LatentCut"
-            }
-            wf["save_tail_latent"] = {
-                "inputs": {
-                    "samples": ["cut_tail_latent", 0],
-                    "filename_prefix": f"{prefix_str}-tail"
-                },
-                "class_type": "SaveLatent"
-            }
-            log(f"Configured native LatentCut (dim=t, amount={request.tail_frames}) + SaveLatent for LTX: prefix={prefix_str}-tail")
-
         if request.save_tail_image:
             wf["slice_tail_image"] = {
                 "inputs": {
@@ -1424,7 +1347,7 @@ class LtxVideoGenerator(BaseVideoGenerator):
             wf=wf,
             prefix_str=prefix_str,
             out_video_name=out_video_name,
-            save_tail_latent=(request.save_tail and request.tail_frames > 0),
+            save_tail_latent=False,
             save_tail_image=request.save_tail_image,
             progress_callback=request.progress_callback
         )
