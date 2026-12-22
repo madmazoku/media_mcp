@@ -284,7 +284,7 @@
         "fps": {
           "type": "integer",
           "enum": [8, 12, 16, 24, 25, 30, 48, 60],
-          "default": 16
+          "description": "Output frame rate. When omitted, the engine's native rate is used (16 for Wan, 24 for LTX and Hunyuan)."
         },
         "fps_multiplier": {
           "type": "integer",
@@ -381,7 +381,7 @@
         "fps": {
           "type": "integer",
           "enum": [8, 12, 16, 24, 25, 30, 48, 60],
-          "default": 16
+          "description": "Output frame rate. When omitted, the engine's native rate is used (16 for Wan, 24 for LTX and Hunyuan)."
         },
         "fps_multiplier": {
           "type": "integer",

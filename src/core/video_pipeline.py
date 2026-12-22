@@ -604,7 +604,7 @@ def prepare_scenario_pipeline(
     v_model = effective_vid["model"]
     width = int(effective_vid.get("width", 832))
     height = int(effective_vid.get("height", 480))
-    fps = int(effective_vid.get("fps", 16))
+    fps = int(effective_vid.get("fps") or get_video_generator_class(v_engine).default_fps)
 
     timing_errors = collect_scenario_timing_errors(scenes, default_engine=v_engine, default_fps=fps)
     ar_errors = collect_scenario_aspect_ratio_errors(scenes, video_width=width, video_height=height)
