@@ -32,7 +32,7 @@ def log(msg: str):
 
 
 # Canonical engine declarations
-IMAGE_ENGINES = ("sdxl", "sdxl-comfy", "flux1", "flux2")
+IMAGE_ENGINES = ("sdxl", "sdxl-comfy", "flux1", "flux2", "krea2")
 VIDEO_ENGINES = ("wan-fast", "wan-full", "ltx", "hunyuan")
 
 _WAN_HIGH_LOW_RGX = re.compile(r"([_-]?)(high|low)(_noise)?(?=[_.-])", re.IGNORECASE)
@@ -239,6 +239,16 @@ def get_models_tree(type_filter: Optional[str] = None, engine_filter: Optional[s
             except Exception as ex:
                 log(f"Notice: Failed to fetch ComfyUI FLUX.2 models: {ex}")
                 img_branch["flux2"] = []
+
+        # Krea 2 (ComfyUI)
+        if not e_filter or e_filter == "krea2":
+            try:
+                unets = _get_unets()
+                krea2_list = [u for u in unets if _classify_comfy_model(u) == "krea2"]
+                img_branch["krea2"] = krea2_list
+            except Exception as ex:
+                log(f"Notice: Failed to fetch ComfyUI Krea 2 models: {ex}")
+                img_branch["krea2"] = []
 
         if img_branch:
             tree["image"] = img_branch

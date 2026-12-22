@@ -347,8 +347,6 @@ class Flux1ImageGenerator(BaseImageGenerator):
     default_steps: int = 28
     default_sampler: str = "euler"
     default_scheduler: Optional[str] = "normal"
-    allow_unclassified_loras: bool = False
-    allow_unclassified_loras: bool = True
     allow_unclassified_loras: bool = True
 
     @classmethod
@@ -379,12 +377,12 @@ class Flux1ImageGenerator(BaseImageGenerator):
     @classmethod
     def matches_model(cls, header: Dict[str, Any], filename: str = "") -> bool:
         fn_lower = Path(filename).name.lower() if filename else ""
-        if "flux2" in fn_lower or "klein" in fn_lower or "_f2" in fn_lower or "hunyuan" in fn_lower:
+        if any(x in fn_lower for x in ("flux2", "klein", "_f2", "hunyuan", "krea2", "krea-2", "krea_2")):
             return False
 
         meta = header.get("__metadata__", {}) if isinstance(header, dict) else {}
         arch_meta = str(meta.get("modelspec.architecture") or meta.get("ss_base_model_version") or "").lower()
-        if "flux2" in arch_meta or "klein" in arch_meta or "hunyuan" in arch_meta:
+        if any(x in arch_meta for x in ("flux2", "klein", "hunyuan", "krea2", "krea-2", "krea_2")):
             return False
 
         tensor_keys = [k for k in header.keys() if k != "__metadata__"] if isinstance(header, dict) else []
@@ -395,7 +393,7 @@ class Flux1ImageGenerator(BaseImageGenerator):
         if not has_flux_blocks:
             return False
 
-        if any("hunyuan" in k for k in tensor_keys):
+        if any("hunyuan" in k or "txtfusion." in k for k in tensor_keys):
             return False
 
         has_block_18 = any("double_blocks.18." in k for k in tensor_keys)
@@ -428,11 +426,11 @@ class Flux1ImageGenerator(BaseImageGenerator):
     ) -> bool:
         meta = meta or {}
         fn_lower = Path(filename).name.lower() if filename else ""
-        if "flux2" in fn_lower or "klein" in fn_lower or "_f2" in fn_lower or "hunyuan" in fn_lower:
+        if any(x in fn_lower for x in ("flux2", "klein", "_f2", "hunyuan", "krea2", "krea-2", "krea_2")):
             return False
 
         base_ver = str(meta.get("ss_base_model_version") or meta.get("modelspec.architecture") or "").lower()
-        if "flux2" in base_ver or "klein" in base_ver or "hunyuan" in base_ver:
+        if any(x in base_ver for x in ("flux2", "klein", "hunyuan", "krea2", "krea-2", "krea_2")):
             return False
 
         if "flux1" in base_ver or "flux" in base_ver or "flux1" in fn_lower or "flux" in fn_lower or "_f1" in fn_lower:
@@ -991,12 +989,12 @@ class SdxlComfyImageGenerator(BaseImageGenerator):
     @classmethod
     def matches_model(cls, header: Dict[str, Any], filename: str = "") -> bool:
         fn_lower = Path(filename).name.lower() if filename else ""
-        if any(x in fn_lower for x in ("flux1", "flux2", "klein", "wan", "hunyuan", "ltx")):
+        if any(x in fn_lower for x in ("flux1", "flux2", "klein", "wan", "hunyuan", "ltx", "krea2", "krea-2", "krea_2")):
             return False
 
         meta = header.get("__metadata__", {}) if isinstance(header, dict) else {}
         arch_meta = str(meta.get("modelspec.architecture") or meta.get("ss_base_model_version") or "").lower()
-        if any(x in arch_meta for x in ("flux1", "flux2", "wan", "hunyuan", "ltx")):
+        if any(x in arch_meta for x in ("flux1", "flux2", "wan", "hunyuan", "ltx", "krea2", "krea-2", "krea_2")):
             return False
 
         if any(x in fn_lower for x in ("sdxl", "pony", "illustrious", "animagine", "netayume")):
@@ -1019,11 +1017,11 @@ class SdxlComfyImageGenerator(BaseImageGenerator):
     ) -> bool:
         meta = meta or {}
         fn_lower = Path(filename).name.lower() if filename else ""
-        if any(x in fn_lower for x in ("flux1", "flux2", "klein", "wan", "hunyuan", "ltx")):
+        if any(x in fn_lower for x in ("flux1", "flux2", "klein", "wan", "hunyuan", "ltx", "krea2", "krea-2", "krea_2")):
             return False
 
         base_ver = str(meta.get("ss_base_model_version") or meta.get("modelspec.architecture") or "").lower()
-        if any(x in base_ver for x in ("flux1", "flux2", "wan", "hunyuan", "ltx")):
+        if any(x in base_ver for x in ("flux1", "flux2", "wan", "hunyuan", "ltx", "krea2", "krea-2", "krea_2")):
             return False
 
         if any(x in base_ver for x in ("sdxl", "pony", "illustrious", "animagine")) or any(x in fn_lower for x in ("xl", "sdxl", "pony", "illustrious", "animagine")):
@@ -1203,6 +1201,324 @@ class SdxlComfyImageGenerator(BaseImageGenerator):
             "service": "comfyui",
             "mode": "inpaint" if request.is_inpaint else ("img2img" if request.is_img2img else "txt2img"),
             "model": ckpt_name,
+            "width": width,
+            "height": height,
+            "seed": seed,
+            "steps": steps,
+            "cfg": cfg,
+            "sampler": sampler_name,
+            "scheduler": scheduler
+        }
+        if request.is_img2img:
+            meta["source_image_path"] = request.image_path
+            meta["denoise"] = float(request.denoise)
+        if request.is_inpaint:
+            meta["mask_path"] = request.mask_path
+        if request.fit:
+            meta["fit"] = request.fit
+
+        return GenerationResult(success=True, image_path=final_path, file_path=final_path, metadata=meta)
+
+
+
+class Krea2ImageGenerator(BaseImageGenerator):
+    """
+    Krea 2 (Turbo & Raw) generator via ComfyUI.
+    Uses UNETLoader, CLIPLoader (type='krea2' for 12-layer Qwen3-VL-4B tap),
+    VAELoader (qwen_image_vae.safetensors), ModelSamplingFlux, dynamic LoraLoaderModelOnly
+    chaining, and KSampler. Supports txt2img, img2img, and inpainting/outpainting.
+    """
+
+    service = "comfyui"
+    engine_id = "krea2"
+    family = "krea2"
+    spatial_stride: int = 16
+    default_cfg: float = 1.0
+    default_guidance: Optional[float] = None
+    default_steps: int = 8
+    default_sampler: str = "euler"
+    default_scheduler: Optional[str] = "simple"
+    allow_unclassified_loras: bool = False
+
+    PROFILES: Dict[str, Dict[str, Any]] = {
+        "turbo": {
+            "name": "turbo",
+            "text_encoder": "qwen3vl_4b_fp8_scaled.safetensors",
+            "vae": "qwen_image_vae.safetensors",
+            "clip_type": "krea2",
+            "steps": 8,
+            "cfg": 1.0,
+            "sampler": "euler",
+            "scheduler": "simple",
+            "base_shift": 0.5,
+            "max_shift": 1.15,
+        },
+        "raw": {
+            "name": "raw",
+            "text_encoder": "qwen3vl_4b_fp8_scaled.safetensors",
+            "vae": "qwen_image_vae.safetensors",
+            "clip_type": "krea2",
+            "steps": 50,
+            "cfg": 3.5,
+            "sampler": "euler",
+            "scheduler": "simple",
+            "base_shift": 0.5,
+            "max_shift": 1.15,
+        },
+    }
+
+    @classmethod
+    def get_samplers(cls, model: str = "") -> List[str]:
+        return ["euler", "dpmpp_2m", "uni_pc"]
+
+    @classmethod
+    def resolve_profile_key(cls, model_name: str = "", header: Optional[Dict[str, Any]] = None) -> str:
+        fn_lower = Path(model_name).name.lower() if model_name else ""
+        meta = header.get("__metadata__", {}) if isinstance(header, dict) else {}
+        arch_meta = str(meta.get("modelspec.architecture") or meta.get("ss_base_model_version") or "").lower()
+        if "raw" in fn_lower or "base" in fn_lower or "raw" in arch_meta:
+            return "raw"
+        return "turbo"
+
+    @classmethod
+    def resolve_components(
+        cls,
+        model_name: str,
+        header: Optional[Dict[str, Any]] = None,
+        settings: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        key = cls.resolve_profile_key(model_name=model_name, header=header)
+        comps = dict(cls.PROFILES.get(key, cls.PROFILES["turbo"]))
+        if settings:
+            for k in ("text_encoder", "vae", "clip_type", "steps", "cfg", "sampler", "scheduler", "base_shift", "max_shift"):
+                if k in settings and settings[k] is not None:
+                    comps[k] = settings[k]
+        return comps
+
+    @classmethod
+    def matches_model(cls, header: Dict[str, Any], filename: str = "") -> bool:
+        fn_lower = Path(filename).name.lower() if filename else ""
+        if "flux1" in fn_lower or "flux2" in fn_lower or "klein" in fn_lower:
+            return False
+
+        meta = header.get("__metadata__", {}) if isinstance(header, dict) else {}
+        arch_meta = str(meta.get("modelspec.architecture") or meta.get("ss_base_model_version") or "").lower()
+        if any(x in arch_meta for x in ("krea2", "krea-2", "krea_2")):
+            return True
+
+        tensor_keys = [k for k in header.keys() if k != "__metadata__"] if isinstance(header, dict) else []
+        if tensor_keys:
+            if any("txtfusion." in k for k in tensor_keys):
+                return True
+            return False
+
+        if any(x in fn_lower for x in ("krea2", "krea-2", "krea_2")):
+            return True
+        return False
+
+    @classmethod
+    def matches_lora(
+        cls,
+        header: Optional[Dict[str, Any]] = None,
+        meta: Optional[Dict[str, Any]] = None,
+        filename: str = ""
+    ) -> bool:
+        meta = meta or {}
+        fn_lower = Path(filename).name.lower() if filename else ""
+        if any(x in fn_lower for x in ("flux", "sdxl", "wan", "hunyuan", "ltx")):
+            return False
+
+        base_ver = str(meta.get("ss_base_model_version") or meta.get("modelspec.architecture") or "").lower()
+        if any(x in base_ver for x in ("flux", "sdxl", "wan", "hunyuan", "ltx")):
+            return False
+
+        if any(x in base_ver for x in ("krea2", "krea-2", "krea_2")) or any(x in fn_lower for x in ("krea2", "krea-2", "krea_2")):
+            return True
+
+        if header and isinstance(header, dict):
+            tensor_keys = [k for k in header.keys() if k != "__metadata__"]
+            if any("text_fusion." in k or "txtfusion." in k for k in tensor_keys):
+                return True
+            if not any("double_blocks." in k for k in tensor_keys) and any("blocks.27." in k for k in tensor_keys):
+                for k in ("transformer.img_in.lora_B.weight", "img_in.lora_B.weight", "first.lora_B.weight"):
+                    t_info = header.get(k)
+                    if isinstance(t_info, dict) and isinstance(t_info.get("shape"), list) and len(t_info["shape"]) >= 2:
+                        if int(t_info["shape"][0]) == 6144:
+                            return True
+        return False
+
+    def generate(self, request: ImageRequest) -> GenerationResult:
+        unet_name = str(request.model or self.settings.get("model") or self.settings.get("checkpoint") or "").strip()
+        if not unet_name:
+            return GenerationResult(success=False, error="Parameter 'model' is required for Krea 2 image generation.")
+
+        full_path = discovery._locate_comfy_file(unet_name, ("unet", "diffusion_models", "checkpoints"))
+        header = lora_inspector.read_safetensors_header(full_path) if full_path else None
+        comps = self.resolve_components(model_name=unet_name, header=header, settings=self.settings)
+
+        clip_name = comps.get("text_encoder", "qwen3vl_4b_fp8_scaled.safetensors")
+        vae_name = comps.get("vae", "qwen_image_vae.safetensors")
+        clip_type = comps.get("clip_type", "krea2")
+        base_shift = float(comps.get("base_shift", 0.5))
+        max_shift = float(comps.get("max_shift", 1.15))
+
+        width = snap_to_step(request.width or self.settings.get("width", 1024), step=self.spatial_stride, default=1024)
+        height = snap_to_step(request.height or self.settings.get("height", 1024), step=self.spatial_stride, default=1024)
+        seed = random.randint(1, 10**14) if request.seed in (-1, None) else int(request.seed)
+        steps = int(request.steps or self.settings.get("steps") or comps.get("steps", 8))
+
+        if request.cfg is not None:
+            cfg = float(request.cfg)
+        elif self.settings.get("cfg") is not None:
+            cfg = float(self.settings["cfg"])
+        else:
+            cfg = float(comps.get("cfg", 1.0))
+
+        sampler_name = str(request.sampler or self.settings.get("sampler") or comps.get("sampler", "euler")).strip().lower()
+        scheduler = str(self.settings.get("scheduler") or comps.get("scheduler", "simple")).strip().lower()
+
+        timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        req_hash = uuid.uuid4().hex[:6]
+        run_prefix = request.run_prefix or f"{timestamp}-{req_hash}"
+        full_prompt = request.prompt.strip()
+        neg_prompt = (request.negative_prompt or self.settings.get("negative_prompt") or "").strip()
+
+        wf: Dict[str, Any] = {
+            "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet_name, "weight_dtype": "default"}},
+            "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip_name, "type": clip_type}},
+            "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae_name}},
+            "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": full_prompt}},
+            "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
+            "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": f"{run_prefix}-krea2", "images": ["8", 0]}}
+        }
+
+        # Negative conditioning: ConditioningZeroOut for CFG<=1.0 without negative_prompt, else CLIPTextEncode
+        if cfg <= 1.0 and not neg_prompt:
+            wf["5"] = {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["4", 0]}}
+        else:
+            wf["5"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": neg_prompt}}
+
+        # Dynamic LoRA chaining via LoraLoaderModelOnly
+        cur_model = ["1", 0]
+        if request.loras:
+            lora_node_id = 20
+            for lora_entry in request.loras:
+                l_name = lora_entry.get("name", "").strip()
+                l_strength = float(lora_entry.get("strength", 0.8))
+                if l_name and l_name.lower() not in ("none", "disabled", "false", ""):
+                    lora_fn = l_name if l_name.endswith(".safetensors") else f"{l_name}.safetensors"
+                    node_key = str(lora_node_id)
+                    wf[node_key] = {
+                        "class_type": "LoraLoaderModelOnly",
+                        "inputs": {
+                            "lora_name": lora_fn,
+                            "model": cur_model,
+                            "strength_model": l_strength
+                        }
+                    }
+                    cur_model = [node_key, 0]
+                    lora_node_id += 1
+
+        # Resolution-aware flow-matching shift
+        wf["6"] = {
+            "class_type": "ModelSamplingFlux",
+            "inputs": {
+                "model": cur_model,
+                "max_shift": max_shift,
+                "base_shift": base_shift,
+                "width": width,
+                "height": height
+            }
+        }
+
+        denoise = 1.0
+        if request.is_img2img:
+            if not Path(request.image_path).is_file():
+                return GenerationResult(success=False, error=f"Source image not found: {request.image_path}")
+            try:
+                uploaded_name = comfy_client.upload_file_to_comfy(
+                    request.image_path,
+                    run_prefix=run_prefix,
+                    suffix="input"
+                )
+            except Exception as ex:
+                return GenerationResult(success=False, error=f"Failed to upload image {request.image_path} to ComfyUI: {ex}")
+            wf["10"] = {"class_type": "LoadImage", "inputs": {"image": uploaded_name}}
+            wf["11"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["10", 0], "vae": ["3", 0]}}
+            latent_input = ["11", 0]
+            denoise = float(request.denoise if request.denoise is not None else 0.65)
+
+            if request.is_inpaint:
+                if not Path(request.mask_path).is_file():
+                    return GenerationResult(success=False, error=f"Mask image not found: {request.mask_path}")
+                try:
+                    uploaded_mask = comfy_client.upload_file_to_comfy(
+                        request.mask_path,
+                        run_prefix=run_prefix,
+                        suffix="mask"
+                    )
+                except Exception as ex:
+                    return GenerationResult(success=False, error=f"Failed to upload mask {request.mask_path} to ComfyUI: {ex}")
+                wf["12"] = {"class_type": "LoadImageMask", "inputs": {"image": uploaded_mask, "channel": "red"}}
+                wf["14"] = {"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["11", 0], "mask": ["12", 0]}}
+                latent_input = ["14", 0]
+        else:
+            wf["10"] = {"class_type": "EmptyLatentImage", "inputs": {"batch_size": 1, "height": height, "width": width}}
+            latent_input = ["10", 0]
+
+        wf["7"] = {
+            "class_type": "KSampler",
+            "inputs": {
+                "model": ["6", 0],
+                "positive": ["4", 0],
+                "negative": ["5", 0],
+                "latent_image": latent_input,
+                "seed": seed,
+                "steps": steps,
+                "cfg": cfg,
+                "sampler_name": sampler_name,
+                "scheduler": scheduler,
+                "denoise": denoise
+            }
+        }
+
+        log(f"Submitting Krea 2 workflow (prefix={run_prefix}, profile={comps.get('name', 'turbo')}, model={unet_name}, {width}x{height}, steps={steps}, cfg={cfg})...")
+        ok, prompt_id = comfy_client.queue_prompt(wf)
+        if not ok:
+            return GenerationResult(success=False, error=f"Failed to queue prompt: {prompt_id}")
+
+        cb = request.progress_callback or _IMAGE_PROGRESS_CALLBACK
+        ok, history = comfy_client.wait_for_prompt(prompt_id, timeout=600, progress_callback=cb)
+        if not ok:
+            return GenerationResult(success=False, error=f"Execution error or timeout: {history}")
+
+        outputs = history.get("outputs", {})
+        images = outputs.get("9", {}).get("images", [])
+        if not images:
+            return GenerationResult(success=False, error="ComfyUI completed but no output image returned")
+
+        first_img = images[0]
+        raw_bytes = comfy_client.download_output_file(
+            filename=first_img["filename"],
+            subfolder=first_img.get("subfolder", ""),
+            file_type=first_img.get("type", "output")
+        )
+
+        save_filename = request.custom_filename or f"{run_prefix}-final.png"
+        p_save = Path(save_filename)
+        out_dir = Path(config.OUTPUT_IMG_DIR) if config.OUTPUT_IMG_DIR else Path(config.get_temp_dir())
+        final_path = (p_save if p_save.is_absolute() else (out_dir / p_save)).resolve().as_posix()
+
+        Path(final_path).parent.mkdir(parents=True, exist_ok=True)
+        with open(final_path, "wb") as f:
+            f.write(raw_bytes)
+
+        meta = {
+            "engine": "krea2",
+            "service": "comfyui",
+            "profile": comps.get("name", "turbo"),
+            "mode": "inpaint" if request.is_inpaint else ("img2img" if request.is_img2img else "txt2img"),
+            "model": unet_name,
             "width": width,
             "height": height,
             "seed": seed,

@@ -13,7 +13,8 @@ from .image_generators import (
     SdxlImageGenerator,
     SdxlComfyImageGenerator,
     Flux1ImageGenerator,
-    Flux2ImageGenerator
+    Flux2ImageGenerator,
+    Krea2ImageGenerator
 )
 from .base import BaseGenerator
 from .video_generators import (
@@ -30,6 +31,7 @@ IMAGE_GENERATOR_REGISTRY: Dict[str, Type[BaseImageGenerator]] = {
     "sdxl-comfy": SdxlComfyImageGenerator,
     "flux1": Flux1ImageGenerator,
     "flux2": Flux2ImageGenerator,
+    "krea2": Krea2ImageGenerator,
 }
 
 VIDEO_GENERATOR_REGISTRY: Dict[str, Type[BaseVideoGenerator]] = {
@@ -91,9 +93,10 @@ def get_video_generator_class(engine_or_name: str = "wan-fast") -> Type[BaseVide
 def get_model_strategies() -> list:
     """
     Returns ordered generator strategy classes for model and LoRA architecture classification.
-    Ordered from most specific to least specific: FLUX.2 -> Hunyuan -> FLUX.1 -> Wan -> LTX -> SDXL (Comfy) -> SDXL (A1111).
+    Ordered from most specific to least specific: Krea 2 -> FLUX.2 -> Hunyuan -> FLUX.1 -> Wan -> LTX -> SDXL (Comfy) -> SDXL (A1111).
     """
     return [
+        Krea2ImageGenerator,
         Flux2ImageGenerator,
         HunyuanVideoGenerator,
         Flux1ImageGenerator,

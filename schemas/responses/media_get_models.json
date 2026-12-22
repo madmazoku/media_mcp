@@ -12,7 +12,8 @@
         "sdxl": { "type": "array", "items": { "type": "string" } },
         "sdxl-comfy": { "type": "array", "items": { "type": "string" } },
         "flux1": { "type": "array", "items": { "type": "string" } },
-        "flux2": { "type": "array", "items": { "type": "string" } }
+        "flux2": { "type": "array", "items": { "type": "string" } },
+        "krea2": { "type": "array", "items": { "type": "string" } }
       },
       "description": "Installed checkpoint and UNET models grouped by image engine"
     },

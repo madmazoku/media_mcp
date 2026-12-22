@@ -40,7 +40,7 @@
       "properties": {
         "engine": {
           "type": "string",
-          "enum": ["sdxl", "sdxl-comfy", "flux1", "flux2"],
+          "enum": ["sdxl", "sdxl-comfy", "flux1", "flux2", "krea2"],
           "description": "Anchor image generation engine"
         },
         "model": {
@@ -135,6 +135,19 @@
           "then": {
             "not": {
               "required": ["loras"]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "engine": { "const": "krea2" }
+            },
+            "required": ["engine"]
+          },
+          "then": {
+            "not": {
+              "required": ["guidance"]
             }
           }
         }

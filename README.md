@@ -2,7 +2,7 @@
 
 Универсальный фреймворк и единый сервер **Model Context Protocol (MCP)** для генерации изображений и последовательного многоблочного видео.
 
-Разработан для работы с **ComfyUI** (FLUX.1 Dev, FLUX.2 Klein, SDXL Comfy, Wan 2.2 I2V, LTX-Video, HunyuanVideo 1.5) и **Automatic1111 WebUI** (SD 1.5, SDXL, Pony, Illustrious).
+Разработан для работы с **ComfyUI** (FLUX.1 Dev, FLUX.2 Klein, Krea 2, SDXL Comfy, Wan 2.2 I2V, LTX-Video, HunyuanVideo 1.5) и **Automatic1111 WebUI** (SD 1.5, SDXL, Pony, Illustrious).
 
 Поддерживает интеграцию с **Google Antigravity**, **Open-WebUI**, **Cursor**, **ChatGPT Agent**, **Claude Desktop** и **Grok**.
 
@@ -18,7 +18,7 @@
    - Единые инвариантные контракты входа и выхода для CLI, Stdio MCP и HTTP SSE.
    - Выделенный инструмент `media_reload_modules` для горячей перезагрузки модулей ядра в топологическом порядке зависимостей без перезапуска процесса сервера.
 3. **Единый пайплайн оптимального разрешения (~1.0 MP) для всех движков изображений:**
-   - Все генераторы (`sdxl`, `sdxl-comfy`, `flux1`, `flux2` с профилями Dev/Klein 9B/Klein 4B) во всех режимах (`txt2img`, `img2img`, `inpaint`, `outpaint`) всегда выполняют диффузию в оптимальном нативном разрешении ~1.0 MP с сохранением пропорций (`native_width` x `native_height`, шаг квантования `64px` для SDXL UNet и `16px` для FLUX DiT), после чего результат масштабируется (Lanczos) к запрошенному размеру `width` x `height`.
+   - Все генераторы (`sdxl`, `sdxl-comfy`, `flux1`, `flux2` с профилями Dev/Klein 9B/Klein 4B, `krea2` с профилями Turbo/Raw) во всех режимах (`txt2img`, `img2img`, `inpaint`, `outpaint`) всегда выполняют диффузию в оптимальном нативном разрешении ~1.0 MP с сохранением пропорций (`native_width` x `native_height`, шаг квантования `64px` для SDXL UNet и `16px` для FLUX/Krea 2 DiT), после чего результат масштабируется (Lanczos) к запрошенному размеру `width` x `height`.
    - При запросе апскейла свыше 1.1 MP или экстремального соотношения сторон (`> 2.4:1`) возвращается информативное поле `warnings`.
 4. **True Forced Prefix Conditioning (5D Latent-Chaining):**
    - Непрерывное сохранение динамики сцены внутри монтажа для `wan-fast`, `wan-full`, `ltx` и `hunyuan`: при `overlap > 0` хвост предыдущего блока (`-tail.latent`) отрезается через `LatentCut` и передаётся в следующий блок через 5D-ноды `WanLatentPrefixLock` / `WanLatentPrefixRestore` (для Wan) и in-canvas ноду `LTXLatentPrefixToVideo` (для LTX) без промежуточного декодирования в пиксели. При `overlap == 0.0` (дефолт) используется бесшовная 1-кадровая сцепка по последнему кадру (`-tail.png`).
@@ -28,7 +28,7 @@
    - Поддержка темпоральной интерполяции кадров через RIFE VFI (`rife47.pth`, целочисленный множитель $\ge 1$) и быстрого пространственного масштабирования через ComfyUI `ImageScale` (`lanczos`, множитель $\ge 1.0$) с квантованием размеров по 16px (Wan/Hunyuan) / 32px (LTX).
    - Архитектурная изоляция: хвосты связывания (`-tail.latent`, `-tail.png`) отбираются строго до апскейла и VFI, исключая рекурсивное накопление артефактов.
 7. **Zero-VRAM Discovery, бандлы Wan 2.2 и парсинг триггеров LoRA:**
-   - Автоматическая классификация архитектур моделей и LoRA (`sdxl`, `sdxl-comfy`, `flux1`, `flux2`, `wan-fast`, `wan-full`, `ltx`, `hunyuan`) по бинарным заголовкам `.safetensors` (`<0.5ms`, без зависимости от `torch`).
+   - Автоматическая классификация архитектур моделей и LoRA (`sdxl`, `sdxl-comfy`, `flux1`, `flux2`, `krea2`, `wan-fast`, `wan-full`, `ltx`, `hunyuan`) по бинарным заголовкам `.safetensors` (`<0.5ms`, без зависимости от `torch`).
    - Автоматическая группировка парных моделей `high_noise` и `low_noise` для `wan-fast` и `wan-full` в единый канонический идентификатор бандла (например, `wan2.2_i2v_14B_fp8_scaled.safetensors`).
    - Извлечение триггерных слов LoRA из заголовков `.safetensors` и sidecar-файлов (`.json`, `.civitai.info`) для всех движков.
 
