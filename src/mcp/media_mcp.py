@@ -7,9 +7,11 @@ Supports Stdio (Antigravity / Claude / Cursor) and SSE HTTP (Open-WebUI).
 """
 
 from __future__ import annotations
+import re
 import sys
 import json
 import uuid
+import hmac
 import queue
 import threading
 import urllib.parse
@@ -39,7 +41,8 @@ def log(msg: str):
 if hasattr(sys.stdin, "reconfigure"):
     try:
         sys.stdin.reconfigure(encoding="utf-8", errors="replace")
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        # newline="\n": never emit CRLF on Windows, it corrupts line-delimited JSON-RPC framing
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace", newline="\n")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
@@ -51,6 +54,11 @@ _IS_SSE_MODE: bool = False
 _CURRENT_PROGRESS_TOKEN: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
     "_CURRENT_PROGRESS_TOKEN", default=None
 )
+# SSE session that issued the request being executed in the current thread (None for stdio / direct HTTP calls)
+_CURRENT_SESSION_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "_CURRENT_SESSION_ID", default=None
+)
+MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024
 
 
 def send_response(resp: dict):
@@ -91,7 +99,10 @@ def broadcast_mcp_progress(message: str, progress: Optional[float] = None, total
         if not _IS_SSE_MODE:
             send_response(progress_notif)
 
-    for _s_id, q in list(_SSE_CLIENTS.items()):
+    # SSE: deliver notifications ONLY to the session that issued the request (never leak across sessions)
+    session_id = _CURRENT_SESSION_ID.get()
+    q = _SSE_CLIENTS.get(session_id) if session_id else None
+    if q is not None:
         try:
             q.put_nowait(log_notif)
             if progress_notif is not None:
@@ -100,10 +111,18 @@ def broadcast_mcp_progress(message: str, progress: Optional[float] = None, total
             pass
 
 
+def _jsonrpc_error(msg_id, code: int, message: str) -> dict:
+    return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
+
+
 def handle_jsonrpc(req: dict) -> Optional[dict]:
+    if not isinstance(req, dict):
+        return _jsonrpc_error(None, -32600, "Invalid Request: expected a JSON object")
     msg_id = req.get("id")
     method = req.get("method")
-    params = req.get("params") or {}
+    params = req.get("params")
+    if not isinstance(params, dict):
+        params = {}
 
     if method == "initialize":
         return {
@@ -131,11 +150,16 @@ def handle_jsonrpc(req: dict) -> Optional[dict]:
         }
     elif method == "tools/call":
         tool_name = params.get("name")
-        tool_args = params.get("arguments") or {}
-        progress_token = params.get("_meta", {}).get("progressToken")
+        tool_args = params.get("arguments")
+        if tool_args is None:
+            tool_args = {}
+        meta = params.get("_meta")
+        progress_token = meta.get("progressToken") if isinstance(meta, dict) else None
         ctx_token = _CURRENT_PROGRESS_TOKEN.set(progress_token)
 
         try:
+            if not isinstance(tool_name, str) or not isinstance(tool_args, dict):
+                raise ValueError("tools/call requires a string 'name' and an object 'arguments'")
             res = execute_tool(tool_name, tool_args, progress_callback=broadcast_mcp_progress)
             return {
                 "jsonrpc": "2.0",
@@ -164,25 +188,79 @@ def handle_jsonrpc(req: dict) -> Optional[dict]:
 # HTTP File Streaming & Range Requests Helper
 # ---------------------------------------------------------------------------
 
-def _serve_file_with_range(handler: BaseHTTPRequestHandler, filepath: str, content_type: str):
+_RANGE_RGX = re.compile(r"^bytes=(\d*)-(\d*)$")
+_IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+_VIDEO_TYPES = {".mp4": "video/mp4"}
+_CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+
+
+def parse_range_header(header: Optional[str], size: int):
+    """
+    Parses a single-range HTTP Range header (RFC 9110 §14).
+    Returns None when the header must be ignored (absent, malformed, multi-range, inverted) and the whole
+    representation served; the string "invalid" for an unsatisfiable range (-> 416); or an inclusive
+    (start, end) tuple.
+    """
+    if not header:
+        return None
+    m = _RANGE_RGX.match(header.strip())
+    if not m:
+        return None
+    first, last = m.groups()
+    if not first and not last:
+        return None
+    if not first:  # suffix range: the last N bytes
+        n = int(last)
+        if n == 0 or size == 0:
+            return "invalid"
+        n = min(n, size)
+        return (size - n, size - 1)
+    start = int(first)
+    if start >= size:
+        return "invalid"
+    end = size - 1 if not last else min(int(last), size - 1)
+    if end < start:
+        return None
+    return (start, end)
+
+
+def _serve_file_with_range(
+    handler: BaseHTTPRequestHandler,
+    filepath: str,
+    content_type: str,
+    head_only: bool = False,
+):
     file_size = Path(filepath).stat().st_size
-    range_header = handler.headers.get("Range")
-    if range_header and range_header.startswith("bytes="):
-        parts = range_header.split("=")[1].split("-")
-        start = int(parts[0]) if parts[0] else 0
-        end = int(parts[1]) if len(parts) > 1 and parts[1] else file_size - 1
-        start = max(0, min(start, file_size - 1))
-        end = max(start, min(end, file_size - 1))
-        length = end - start + 1
+    rng = parse_range_header(handler.headers.get("Range"), file_size)
 
-        handler.send_response(206)
-        handler.send_header("Content-Type", content_type)
-        handler.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
-        handler.send_header("Content-Length", str(length))
+    if rng == "invalid":
+        handler.send_response(416)
+        handler.send_header("Content-Range", f"bytes */{file_size}")
         handler.send_header("Accept-Ranges", "bytes")
-        handler.send_header("Access-Control-Allow-Origin", "*")
+        handler.send_header("Content-Length", "0")
         handler.end_headers()
+        return
 
+    if rng is None:
+        status, start, length = 200, 0, file_size
+    else:
+        start, end = rng
+        status, length = 206, end - start + 1
+
+    handler.send_response(status)
+    handler.send_header("Content-Type", content_type)
+    if status == 206:
+        handler.send_header("Content-Range", f"bytes {start}-{start + length - 1}/{file_size}")
+    handler.send_header("Content-Length", str(length))
+    handler.send_header("Accept-Ranges", "bytes")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler._send_cors_headers()
+    handler.end_headers()
+
+    if head_only or length == 0:
+        return
+
+    try:
         with open(filepath, "rb") as f:
             f.seek(start)
             remaining = length
@@ -193,21 +271,27 @@ def _serve_file_with_range(handler: BaseHTTPRequestHandler, filepath: str, conte
                     break
                 handler.wfile.write(buf)
                 remaining -= len(buf)
-    else:
-        handler.send_response(200)
-        handler.send_header("Content-Type", content_type)
-        handler.send_header("Content-Length", str(file_size))
-        handler.send_header("Accept-Ranges", "bytes")
-        handler.send_header("Access-Control-Allow-Origin", "*")
-        handler.end_headers()
+    except _CLIENT_GONE:
+        # Players routinely abort range streams (seek / close); this is not an error.
+        pass
 
-        with open(filepath, "rb") as f:
-            chunk_size = 64 * 1024
-            while True:
-                buf = f.read(chunk_size)
-                if not buf:
-                    break
-                handler.wfile.write(buf)
+
+def _resolve_media_file(base_dir: str, url_path: str, allowed: Dict[str, str]):
+    """
+    Maps '/images/<name>' to a file strictly inside base_dir. Returns (Path, content_type) or None.
+    Rejects anything that is not a plain file name with an allowed extension (separators, drive/stream
+    specifiers like 'x.png:stream', hidden files).
+    """
+    if not base_dir:
+        return None
+    name = urllib.parse.unquote(url_path.rsplit("/", 1)[-1])
+    if not name or name != Path(name).name or ":" in name or "\\" in name or name.startswith("."):
+        return None
+    ctype = allowed.get(Path(name).suffix.lower())
+    if not ctype:
+        return None
+    fp = Path(base_dir) / name
+    return (fp, ctype) if fp.is_file() else None
 
 
 # ---------------------------------------------------------------------------
@@ -218,40 +302,94 @@ class MediaSseHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         log(f"[sse-http] {format % args}")
 
+    # -- security helpers ---------------------------------------------------
+
+    def _origin_allowed(self) -> bool:
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True  # non-browser clients send no Origin
+        return origin.rstrip("/") in config.MEDIA_MCP_ALLOWED_ORIGINS
+
+    def _authorized(self) -> bool:
+        token = config.MEDIA_MCP_TOKEN
+        if not token:
+            return True
+        supplied = self.headers.get("Authorization", "")
+        return hmac.compare_digest(supplied.encode("utf-8"), f"Bearer {token}".encode("utf-8"))
+
+    def _send_cors_headers(self):
+        origin = self.headers.get("Origin")
+        if origin and self._origin_allowed():
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges")
+
+    def _guard_control_plane(self) -> bool:
+        """Origin + bearer-token gate for the SSE and /messages endpoints. Sends the error and returns False."""
+        if not self._origin_allowed():
+            self.send_error(403, "Origin not allowed")
+            return False
+        if not self._authorized():
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Bearer realm="media-mcp"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return False
+        return True
+
+    def _reply_json(self, status: int, payload: dict):
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    # -- verbs ---------------------------------------------------------------
+
     def do_OPTIONS(self):
-        self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        if not self._origin_allowed():
+            self.send_error(403, "Origin not allowed")
+            return
+        self.send_response(204)
+        self._send_cors_headers()
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, Range")
-        self.send_header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges")
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def do_HEAD(self):
+        self._handle_get(head_only=True)
+
     def do_GET(self):
+        self._handle_get(head_only=False)
+
+    def _handle_get(self, head_only: bool):
         parsed = urllib.parse.urlparse(self.path)
 
         # Serve generated images
         if parsed.path.startswith(("/images/", "/image/")):
-            filename = Path(parsed.path).name
-            fp = Path(config.OUTPUT_IMG_DIR) / filename
-            if fp.is_file():
-                ctype = "image/png" if filename.lower().endswith(".png") else "image/jpeg"
-                _serve_file_with_range(self, fp.as_posix(), ctype)
+            found = _resolve_media_file(config.OUTPUT_IMG_DIR, parsed.path, _IMAGE_TYPES)
+            if found:
+                _serve_file_with_range(self, found[0].as_posix(), found[1], head_only=head_only)
                 return
             self.send_error(404, "Image Not Found")
             return
 
         # Serve generated videos with Range requests
         if parsed.path.startswith(("/video/", "/videos/")):
-            filename = Path(parsed.path).name
-            fp = Path(config.OUTPUT_VID_DIR) / filename
-            if fp.is_file():
-                _serve_file_with_range(self, fp.as_posix(), "video/mp4")
+            found = _resolve_media_file(config.OUTPUT_VID_DIR, parsed.path, _VIDEO_TYPES)
+            if found:
+                _serve_file_with_range(self, found[0].as_posix(), found[1], head_only=head_only)
                 return
             self.send_error(404, "Video Not Found")
             return
 
         # SSE Endpoint
-        if parsed.path in ("/sse", "/", ""):
+        if parsed.path in ("/sse", "/", "") and not head_only:
+            if not self._guard_control_plane():
+                return
             session_id = uuid.uuid4().hex
             q: queue.Queue = queue.Queue()
             _SSE_CLIENTS[session_id] = q
@@ -259,14 +397,13 @@ class MediaSseHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "keep-alive")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self._send_cors_headers()
             self.end_headers()
 
-            self.wfile.write(f"event: endpoint\r\ndata: /messages?session_id={session_id}\r\n\r\n".encode("utf-8"))
-            self.wfile.flush()
-            log(f"SSE client connected: {session_id}")
-
             try:
+                self.wfile.write(f"event: endpoint\r\ndata: /messages?session_id={session_id}\r\n\r\n".encode("utf-8"))
+                self.wfile.flush()
+                log(f"SSE client connected: {session_id}")
                 while True:
                     try:
                         msg = q.get(timeout=15.0)
@@ -277,7 +414,7 @@ class MediaSseHandler(BaseHTTPRequestHandler):
                     except queue.Empty:
                         self.wfile.write(b": ping\r\n\r\n")
                         self.wfile.flush()
-            except (ConnectionResetError, BrokenPipeError):
+            except _CLIENT_GONE:
                 pass
             finally:
                 log(f"SSE client disconnected: {session_id}")
@@ -287,43 +424,91 @@ class MediaSseHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path in ("/messages", "/sse", "/", ""):
-            query_params = urllib.parse.parse_qs(parsed.query)
-            session_id = query_params.get("session_id", [None])[0]
-            content_length = int(self.headers.get("Content-Length", 0))
-            raw_body = self.rfile.read(content_length)
+        if parsed.path not in ("/messages", "/sse", "/", ""):
+            self.send_error(404, "Not Found")
+            return
+        if not self._guard_control_plane():
+            return
 
+        # Reject CORS "simple" requests (text/plain, form posts) that a web page could fire without preflight.
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            self.send_error(415, "Content-Type must be application/json")
+            return
+
+        try:
+            content_length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self.send_error(411, "Valid Content-Length required")
+            return
+        if content_length < 0:
+            self.send_error(400, "Invalid Content-Length")
+            return
+        if content_length > MAX_REQUEST_BODY_BYTES:
+            self.send_error(413, "Request body too large")
+            return
+        raw_body = self.rfile.read(content_length)
+
+        try:
+            req = json.loads(raw_body.decode("utf-8"))
+        except Exception as e:
+            self._reply_json(400, _jsonrpc_error(None, -32700, f"Parse error: {e}"))
+            return
+
+        query_params = urllib.parse.parse_qs(parsed.query)
+        session_id = query_params.get("session_id", [None])[0]
+        session_q = _SSE_CLIENTS.get(session_id) if session_id else None
+
+        if session_q is not None:
+            # MCP SSE transport: acknowledge immediately, deliver the result over the event stream.
+            self.send_response(202)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "8")
+            self.end_headers()
+            self.wfile.write(b"Accepted")
+            threading.Thread(
+                target=_run_session_request,
+                args=(session_id, req),
+                name=f"sse-req-{session_id[:6]}",
+                daemon=True,
+            ).start()
+        else:
             try:
-                req = json.loads(raw_body.decode("utf-8"))
                 resp = handle_jsonrpc(req)
             except Exception as e:
-                resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": str(e)}}
-
-            if session_id and session_id in _SSE_CLIENTS:
-                self.send_response(202)
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Content-Type", "text/plain")
-                self.end_headers()
-                self.wfile.write(b"Accepted")
-                if resp is not None:
-                    _SSE_CLIENTS[session_id].put(resp)
-            else:
-                resp_bytes = json.dumps(resp or {}, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(resp_bytes)))
-                self.end_headers()
-                self.wfile.write(resp_bytes)
-        else:
-            self.send_error(404, "Not Found")
+                resp = _jsonrpc_error(req.get("id") if isinstance(req, dict) else None, -32603, str(e))
+            self._reply_json(200, resp or {})
 
 
-def run_sse_server(host: str = "0.0.0.0", port: int = 7865):
+def _run_session_request(session_id: str, req: Any):
+    """Executes one JSON-RPC request for an SSE session and pushes the response onto that session's stream."""
+    ctx = _CURRENT_SESSION_ID.set(session_id)
+    try:
+        try:
+            resp = handle_jsonrpc(req)
+        except Exception as e:
+            resp = _jsonrpc_error(req.get("id") if isinstance(req, dict) else None, -32603, str(e))
+        q = _SSE_CLIENTS.get(session_id)
+        if resp is not None and q is not None:
+            q.put(resp)
+    finally:
+        _CURRENT_SESSION_ID.reset(ctx)
+
+
+def run_sse_server(host: Optional[str] = None, port: Optional[int] = None):
     global _IS_SSE_MODE
     _IS_SSE_MODE = True
     sys.stdout = sys.stderr
+    host = host or config.MEDIA_MCP_HOST
+    port = port or config.MEDIA_MCP_PORT
+    if host not in ("127.0.0.1", "localhost", "::1") and not config.MEDIA_MCP_TOKEN:
+        log(
+            f"WARNING: SSE server binds to non-loopback address '{host}' without 'media_mcp_token'. "
+            "Anyone who can reach this port can run generations and read local images. Set 'media_mcp_token' in config.json."
+        )
     server = ThreadingHTTPServer((host, port), MediaSseHandler)
+    server.daemon_threads = True
     log(f"Media MCP Unified SSE Server listening on http://{host}:{port}/sse")
     log(f"For Open-WebUI URL: http://host.docker.internal:{port}/sse")
     try:
@@ -333,7 +518,10 @@ def run_sse_server(host: str = "0.0.0.0", port: int = 7865):
 
 
 def _async_tool_worker(req: dict):
-    resp = handle_jsonrpc(req)
+    try:
+        resp = handle_jsonrpc(req)
+    except Exception as e:
+        resp = _jsonrpc_error(req.get("id") if isinstance(req, dict) else None, -32603, str(e))
     if resp is not None:
         send_response(resp)
 
@@ -356,7 +544,11 @@ def run_stdio_server():
         try:
             req = json.loads(line)
         except Exception as e:
-            send_response({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {str(e)}"}})
+            send_response(_jsonrpc_error(None, -32700, f"Parse error: {str(e)}"))
+            continue
+
+        if not isinstance(req, dict):
+            send_response(_jsonrpc_error(None, -32600, "Invalid Request: expected a JSON object"))
             continue
 
         method = req.get("method")
@@ -379,9 +571,12 @@ if __name__ == "__main__":
 
     if "--sse" in sys.argv:
         port = config.MEDIA_MCP_PORT
+        host = config.MEDIA_MCP_HOST
         for arg in sys.argv:
             if arg.startswith("--port="):
-                port = int(arg.split("=")[1])
-        run_sse_server(port=port)
+                port = int(arg.split("=", 1)[1])
+            elif arg.startswith("--host="):
+                host = arg.split("=", 1)[1]
+        run_sse_server(host=host, port=port)
     else:
         run_stdio_server()
