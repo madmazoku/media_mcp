@@ -42,6 +42,19 @@ def set_global_progress_callback(cb):
     set_image_progress_callback(cb)
 
 
+def _opt(params: Dict[str, Any], key: str, default: Any) -> Any:
+    """Returns params[key], treating a missing key AND an explicit JSON null as 'use the default'."""
+    val = params.get(key)
+    return default if val is None else val
+
+
+def _images_dir() -> Path:
+    """Configured images output directory (falls back to the temp dir when unset/not created yet)."""
+    if config.OUTPUT_IMG_DIR and Path(config.OUTPUT_IMG_DIR).is_dir():
+        return Path(config.OUTPUT_IMG_DIR)
+    return get_temp_dir()
+
+
 def calculate_native_dimensions(
     image_input: Any,
     target_area: int = 1024 * 1024,
@@ -81,10 +94,31 @@ def calculate_native_dimensions(
     ideal_h = math.sqrt(target_area / ar)
     ideal_w = ideal_h * ar
 
-    native_w = max(min_dim, min(max_dim, int(round(ideal_w / multiple_of) * multiple_of)))
-    native_h = max(min_dim, min(max_dim, int(round(ideal_h / multiple_of) * multiple_of)))
+    # Clamp to [min_dim, max_dim] by scaling BOTH sides together so the aspect ratio survives
+    # (independent per-axis clamping used to squash e.g. 3:1 into ~2.6:1).
+    biggest = max(ideal_w, ideal_h)
+    if biggest > max_dim:
+        k = max_dim / biggest
+        ideal_w, ideal_h = ideal_w * k, ideal_h * k
+    smallest = min(ideal_w, ideal_h)
+    if smallest < min_dim:
+        k = min_dim / smallest
+        ideal_w, ideal_h = ideal_w * k, ideal_h * k
 
-    return native_w, native_h
+    def _on_grid(v: float, lo: bool) -> int:
+        q = (math.floor(v / multiple_of) if lo else math.ceil(v / multiple_of)) * multiple_of
+        return max(min_dim, min(max_dim, int(q)))
+
+    # Quantize to the stride grid choosing the neighbouring grid point whose aspect ratio is closest to the
+    # source (small penalty for drifting away from the target area) instead of rounding each side blindly.
+    best: Optional[Tuple[float, int, int]] = None
+    for cand_w in {_on_grid(ideal_w, True), _on_grid(ideal_w, False)}:
+        for cand_h in {_on_grid(ideal_h, True), _on_grid(ideal_h, False)}:
+            err = abs(math.log(cand_w / cand_h) - math.log(ar)) + 0.25 * abs(math.log(cand_w * cand_h / target_area))
+            if best is None or err < best[0]:
+                best = (err, cand_w, cand_h)
+    assert best is not None
+    return best[1], best[2]
 
 
 def _make_Mask_for_outpaint(
@@ -174,21 +208,21 @@ def generate_image(params: Dict[str, Any]) -> Tuple[bool, Optional[str], Optiona
         return False, None, None, {"error": "Parameter 'model' is required for image generation"}
 
     steps = int(params["steps"]) if params.get("steps") is not None else None
-    seed = int(params.get("seed", -1))
+    seed = int(_opt(params, "seed", -1))
     negative_prompt = params.get("negative_prompt", "")
     sampler = params.get("sampler") or params.get("sampler_name")
 
     resolved_defaults = gen_cls.resolve_components(model, settings=params) if hasattr(gen_cls, "resolve_components") else {}
     default_cfg = resolved_defaults.get("cfg", gen_cls.default_cfg)
-    cfg_val = float(params.get("cfg", default_cfg))
+    cfg_val = float(_opt(params, "cfg", default_cfg))
     default_guidance = resolved_defaults.get("guidance", gen_cls.default_guidance if gen_cls.default_guidance is not None else cfg_val)
-    guidance_val = float(params.get("guidance", default_guidance))
+    guidance_val = float(_opt(params, "guidance", default_guidance))
 
     loras: Optional[List[Dict[str, Any]]] = None
     if "loras" in params and isinstance(params["loras"], list):
         loras = params["loras"]
     elif "lora" in params and params["lora"]:
-        loras = [{"name": str(params["lora"]), "strength": float(params.get("lora_strength", 0.8))}]
+        loras = [{"name": str(params["lora"]), "strength": float(_opt(params, "lora_strength", 0.8))}]
 
     # Fit & dimension validation rules
     fit_mode = params.get("fit")
@@ -206,13 +240,13 @@ def generate_image(params: Dict[str, Any]) -> Tuple[bool, Optional[str], Optiona
             "error": "Manual 'width' and 'height' cannot be combined with 'image_path' unless 'fit' is specified ('crop' or 'outpaint')."
         }
     else:
-        target_w = snap_to_16(int(params.get("width", 1024)))
-        target_h = snap_to_16(int(params.get("height", 1024)))
+        target_w = snap_to_16(int(_opt(params, "width", 1024)))
+        target_h = snap_to_16(int(_opt(params, "height", 1024)))
 
     source_img_path = None
     original_source_path = None
     default_denoise = 0.85 if fit_mode == "outpaint" else 0.65
-    denoise_val = float(params.get("denoise", default_denoise))
+    denoise_val = float(_opt(params, "denoise", default_denoise))
     prepared_mask_path = None
     original_mask_path = None
     warnings: List[str] = []
@@ -240,7 +274,7 @@ def generate_image(params: Dict[str, Any]) -> Tuple[bool, Optional[str], Optiona
         p = Path(raw_src)
         if not p.is_file():
             found = False
-            for parent_cand in [Path.cwd(), Path(config.OUTPUT_IMG_DIR), Path(config.WORKFLOWS_DIR)]:
+            for parent_cand in [Path.cwd(), _images_dir(), Path(config.WORKFLOWS_DIR or ".")]:
                 cand = parent_cand / raw_src
                 if cand.is_file():
                     p = cand
@@ -248,7 +282,7 @@ def generate_image(params: Dict[str, Any]) -> Tuple[bool, Optional[str], Optiona
                     break
             if not found:
                 return False, None, None, {"error": f"Source image for img2img not found on disk: {raw_src}"}
-        original_source_path = str(p.resolve())
+        original_source_path = p.resolve().as_posix()
         source_img_path = original_source_path
 
         # Resolve optional user-provided mask path
@@ -258,7 +292,7 @@ def generate_image(params: Dict[str, Any]) -> Tuple[bool, Optional[str], Optiona
             p_mask = Path(raw_user_mask)
             if not p_mask.is_file():
                 found_m = False
-                for parent_cand in [Path.cwd(), Path(config.OUTPUT_IMG_DIR), Path(config.WORKFLOWS_DIR)]:
+                for parent_cand in [Path.cwd(), _images_dir(), Path(config.WORKFLOWS_DIR or ".")]:
                     cand_m = parent_cand / raw_user_mask
                     if cand_m.is_file():
                         p_mask = cand_m
@@ -266,7 +300,7 @@ def generate_image(params: Dict[str, Any]) -> Tuple[bool, Optional[str], Optiona
                         break
                 if not found_m:
                     return False, None, None, {"error": f"Inpainting mask file not found on disk: {raw_user_mask}"}
-            original_mask_path = str(p_mask.resolve())
+            original_mask_path = p_mask.resolve().as_posix()
 
             # Validate aspect ratio: |AR_mask - AR_src| / AR_src <= 0.01
             try:
@@ -331,7 +365,7 @@ def generate_image(params: Dict[str, Any]) -> Tuple[bool, Optional[str], Optiona
                     # we cleanly crop to target resolution without destructive empty-prompt diffusion
                     if not prompt and user_mask_l is None and "denoise" not in params:
                         log(f"Passive crop adaptation: saving cropped image without diffusion to {custom_fn}")
-                        out_p = Path(custom_fn) if Path(custom_fn).is_absolute() else (temp_dir / custom_fn)
+                        out_p = Path(custom_fn) if Path(custom_fn).is_absolute() else (_images_dir() / custom_fn)
                         out_p.parent.mkdir(parents=True, exist_ok=True)
                         if (native_w, native_h) != (target_w, target_h):
                             final_im = cropped_im.resize((target_w, target_h), Image.Resampling.LANCZOS)
@@ -365,7 +399,10 @@ def generate_image(params: Dict[str, Any]) -> Tuple[bool, Optional[str], Optiona
                             "height": target_h,
                             "native_width": native_w,
                             "native_height": native_h,
-                            "passive_crop": True
+                            "engine": engine_name,
+                            "model": model,
+                            "passive_crop": True,
+                            **({"warnings": list(warnings)} if warnings else {})
                         }
 
                 elif fit_mode == "outpaint":
@@ -522,6 +559,10 @@ def generate_image(params: Dict[str, Any]) -> Tuple[bool, Optional[str], Optiona
             res.metadata["warnings"] = warnings
 
         return True, res.image_path, None, res.metadata
+    except Exception as ex:
+        # Backend HTTP errors, malformed LoRA entries, disk errors...: always answer with a structured error.
+        log(f"Image generation raised {type(ex).__name__}: {ex}")
+        return False, None, None, {"error": f"{engine_name} generation failed: {type(ex).__name__}: {ex}"}
     finally:
         from . import comfy_client
         if comfy_client.is_interrupted():
@@ -545,14 +586,14 @@ def generate_anchor_frame(
     if keyframe_path:
         p = Path(keyframe_path)
         if not p.is_file():
-            for base in [Path.cwd(), Path(config.OUTPUT_IMG_DIR), Path(config.WORKFLOWS_DIR)]:
+            for base in [Path.cwd(), _images_dir(), Path(config.WORKFLOWS_DIR or ".")]:
                 cand = base / keyframe_path
                 if cand.is_file():
                     p = cand
                     break
         if p.is_file():
             log(f"Using ready anchor keyframe: {p}")
-            return True, str(p.resolve()), None, {}
+            return True, p.resolve().as_posix(), None, {}
         return False, f"Anchor keyframe_path not found on disk: {keyframe_path}", None, {}
 
     has_prompt = bool(anchor_meta.get("prompt", "").strip())
