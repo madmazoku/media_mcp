@@ -8,6 +8,7 @@ and LTX-2.3 22B with True 5D Latent Prefix Locking and Restoration.
 
 from __future__ import annotations
 import sys
+import time
 import uuid
 import datetime
 import shutil
@@ -62,13 +63,27 @@ class BaseVideoGenerator(BaseGenerator):
             "settings": dict(self.settings)
         }
 
-    def _locate_direct_output(self, prefix_match: str, ext: str, exclude_prefix: Optional[str] = None) -> Optional[str]:
-        """Checks top-level COMFY_OUTPUT_DIR directly without recursive os.walk."""
+    @staticmethod
+    def _is_output_stable(path: str, settle_seconds: float = 2.0) -> bool:
+        """True if the file size is non-zero and unchanged over a short interval (not still being written)."""
+        try:
+            size_a = Path(path).stat().st_size
+            time.sleep(settle_seconds)
+            size_b = Path(path).stat().st_size
+            return size_a > 0 and size_a == size_b
+        except OSError:
+            return False
+
+    def _locate_direct_output(self, prefix_match: str, ext: str, exclude_prefix: Optional[str] = None, subfolder: str = "") -> Optional[str]:
+        """Checks COMFY_OUTPUT_DIR (optionally one named subfolder, e.g. 'latents') directly without recursive os.walk."""
         out_dir = config.COMFY_OUTPUT_DIR
         if not out_dir or not Path(out_dir).is_dir():
             return None
+        scan_dir = Path(out_dir) / subfolder if subfolder else Path(out_dir)
+        if not scan_dir.is_dir():
+            return None
         try:
-            for entry in Path(out_dir).iterdir():
+            for entry in scan_dir.iterdir():
                 if not entry.is_file():
                     continue
                 name = entry.name
@@ -103,16 +118,27 @@ class BaseVideoGenerator(BaseGenerator):
         if ok:
             outputs = history.get("outputs", {})
         else:
-            # Disk fallback: verify if ComfyUI finished rendering and saved the file directly to disk
+            err_text = history.get("error", str(history)) if isinstance(history, dict) else str(history)
+            # Disk fallback is ONLY legitimate when ComfyUI's HTTP loop went silent (heavy compute): the render may
+            # have finished anyway. After an interrupt / timeout / execution error the prompt was cancelled or failed,
+            # so any matching file is partial or stale and must never be accepted.
+            if not (isinstance(history, dict) and history.get("unresponsive")):
+                return GenerationResult(success=False, error=err_text)
             found_fallback = self._locate_direct_output(
                 prefix_match=prefix_str,
                 ext=".mp4",
                 exclude_prefix=f"{prefix_str}-tail"
             )
-            if found_fallback and Path(found_fallback).is_file():
-                log(f"ComfyUI HTTP monitoring returned non-ok ({history}), but valid MP4 output file was found on disk: {found_fallback}")
+            if found_fallback and Path(found_fallback).is_file() and self._is_output_stable(found_fallback):
+                log(f"ComfyUI HTTP monitoring returned non-ok ({err_text}), but a finished MP4 output file was found on disk: {found_fallback}")
+                if save_tail_latent and not self._locate_direct_output(prefix_match=f"{prefix_str}-tail", ext=".latent", subfolder="latents") \
+                        and not self._locate_direct_output(prefix_match=f"{prefix_str}-tail", ext=".latent"):
+                    return GenerationResult(
+                        success=False,
+                        error=f"{err_text} (video found on disk, but the required tail latent is missing; refusing to break latent chaining silently)"
+                    )
             else:
-                return GenerationResult(success=False, error=str(history))
+                return GenerationResult(success=False, error=err_text)
         temp_dir = config.get_temp_dir()
 
         # 1. Locate core video
@@ -155,7 +181,10 @@ class BaseVideoGenerator(BaseGenerator):
                 sub = saved_latents[0].get("subfolder", "")
                 found_latent = comfy_client.find_comfy_output_file(fn, sub)
             if not found_latent:
-                found_latent = self._locate_direct_output(prefix_match=f"{prefix_str}-tail", ext=".latent")
+                found_latent = (
+                    self._locate_direct_output(prefix_match=f"{prefix_str}-tail", ext=".latent", subfolder="latents")
+                    or self._locate_direct_output(prefix_match=f"{prefix_str}-tail", ext=".latent")
+                )
             if found_latent and Path(found_latent).is_file():
                 out_tail_latent_path = (Path(temp_dir) / f"{prefix_str}-tail.latent").resolve().as_posix()
                 shutil.copy2(found_latent, out_tail_latent_path)

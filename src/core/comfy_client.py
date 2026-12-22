@@ -67,6 +67,9 @@ def make_request(endpoint: str, data: dict = None, method: str = "GET", raw: boo
     resp.raise_for_status()
     if raw:
         return resp.content
+    if not resp.content:
+        # Endpoints such as POST /interrupt and POST /queue answer 200 with an empty body.
+        return {}
     return resp.json()
 
 
@@ -141,6 +144,24 @@ def is_interrupted() -> bool:
     return _INTERRUPT_FLAG
 
 
+def cancel_prompt(prompt_id: str) -> None:
+    """
+    Best-effort targeted cancellation of one of OUR prompts: interrupts it only if it is the one
+    currently running (POST /interrupt with prompt_id) and removes it from the pending queue
+    (POST /queue {"delete": [...]}). Never touches other clients' prompts.
+    """
+    if not prompt_id:
+        return
+    try:
+        make_request("/interrupt", data={"prompt_id": prompt_id}, method="POST", timeout=5)
+    except Exception as ex:
+        log(f"Targeted interrupt of prompt {prompt_id[:8]} failed: {ex}")
+    try:
+        make_request("/queue", data={"delete": [prompt_id]}, method="POST", timeout=5)
+    except Exception as ex:
+        log(f"Queue delete of prompt {prompt_id[:8]} failed: {ex}")
+
+
 def queue_prompt(workflow: Dict[str, Any]) -> Tuple[bool, str]:
     payload = {"prompt": workflow}
     try:
@@ -176,6 +197,31 @@ def wait_for_prompt(
     max_unresponsive_seconds: float = 300.0
 ) -> Tuple[bool, Dict[str, Any]]:
     """
+    Waits for a prompt to finish. On every exit where WE gave up while the prompt may still be alive
+    (interrupt, execution/queue timeout) the prompt is cancelled in ComfyUI so it cannot keep running on the
+    GPU after the caller released the GPU lock. Failure dicts carry `abandoned` (we cancelled it) or
+    `unresponsive` (ComfyUI HTTP loop stayed silent; the render may still finish and be found on disk).
+    """
+    ok, info = _wait_for_prompt_impl(
+        prompt_id,
+        timeout=timeout,
+        poll_interval=poll_interval,
+        progress_callback=progress_callback,
+        max_unresponsive_seconds=max_unresponsive_seconds,
+    )
+    if not ok and isinstance(info, dict) and info.get("abandoned"):
+        cancel_prompt(prompt_id)
+    return ok, info
+
+
+def _wait_for_prompt_impl(
+    prompt_id: str,
+    timeout: int = 1800,
+    poll_interval: float = 2.0,
+    progress_callback: Optional[Any] = None,
+    max_unresponsive_seconds: float = 300.0
+) -> Tuple[bool, Dict[str, Any]]:
+    """
     Monitors prompt execution in ComfyUI with active queue tracking and HTTP Keep-Alive.
     Includes a robust grace period for ComfyUI HTTP event loop unresponsiveness during
     heavy GPU, VAE decoding, or frame interpolation workloads.
@@ -192,7 +238,7 @@ def wait_for_prompt(
     while True:
         if _INTERRUPT_FLAG:
             log(f"Aborting wait_for_prompt for {prompt_id} due to interrupt.")
-            return False, {"error": "Execution interrupted by user request"}
+            return False, {"error": "Execution interrupted by user request", "interrupted": True, "abandoned": True}
 
         now = time.time()
         total_elapsed = now - start_time
@@ -204,7 +250,7 @@ def wait_for_prompt(
                 prompt_hist = history[prompt_id]
                 status = prompt_hist.get("status", {})
                 if status.get("status_str") == "error":
-                    return False, {"error": status.get("messages", "ComfyUI reported execution error")}
+                    return False, {"error": _format_exec_error(status)}
                 if status.get("completed", False) or (prompt_hist.get("outputs") and len(prompt_hist["outputs"]) > 0):
                     return True, prompt_hist
         except Exception:
@@ -251,14 +297,15 @@ def wait_for_prompt(
                     execution_start_time = now
                 exec_elapsed = now - execution_start_time
                 if exec_elapsed > timeout:
-                    return False, {"error": f"Execution timeout after {timeout}s diffusing prompt {prompt_id}"}
+                    return False, {"error": f"Execution timeout after {timeout}s diffusing prompt {prompt_id}", "abandoned": True}
 
                 if unresponsive_dur > max_unresponsive_seconds:
                     return False, {
                         "error": (
                             f"ComfyUI HTTP event loop remained unresponsive for {int(unresponsive_dur)}s "
                             f"(exceeded {int(max_unresponsive_seconds)}s grace period) while diffusing prompt {prompt_id[:8]}"
-                        )
+                        ),
+                        "unresponsive": True
                     }
 
                 if total_elapsed - last_notify >= 5.0:
@@ -275,13 +322,14 @@ def wait_for_prompt(
                     log(msg)
             else:
                 if total_elapsed > max_queue_wait:
-                    return False, {"error": f"Queue wait timeout after {int(max_queue_wait)}s waiting for prompt {prompt_id}"}
+                    return False, {"error": f"Queue wait timeout after {int(max_queue_wait)}s waiting for prompt {prompt_id}", "abandoned": True}
                 if unresponsive_dur > max_unresponsive_seconds:
                     return False, {
                         "error": (
                             f"ComfyUI HTTP event loop remained unresponsive for {int(unresponsive_dur)}s "
                             f"(exceeded {int(max_unresponsive_seconds)}s grace period) waiting for prompt {prompt_id[:8]}"
-                        )
+                        ),
+                        "unresponsive": True
                     }
 
             time.sleep(poll_interval)
@@ -293,7 +341,7 @@ def wait_for_prompt(
         # 4. Handle known queue states
         if in_pending:
             if total_elapsed > max_queue_wait:
-                return False, {"error": f"Queue wait timeout after {int(max_queue_wait)}s waiting for prompt {prompt_id}"}
+                return False, {"error": f"Queue wait timeout after {int(max_queue_wait)}s waiting for prompt {prompt_id}", "abandoned": True}
 
             if total_elapsed - last_notify >= 3.0:
                 last_notify = total_elapsed
@@ -312,7 +360,7 @@ def wait_for_prompt(
 
             exec_elapsed = now - execution_start_time
             if exec_elapsed > timeout:
-                return False, {"error": f"Execution timeout after {timeout}s diffusing prompt {prompt_id}"}
+                return False, {"error": f"Execution timeout after {timeout}s diffusing prompt {prompt_id}", "abandoned": True}
 
             if total_elapsed - last_notify >= 3.0:
                 last_notify = total_elapsed
@@ -328,7 +376,7 @@ def wait_for_prompt(
             # Prompt has left queue_running and queue_fetch_ok is True.
             # Give ComfyUI up to 15 seconds (with retries) to serialize history and flush outputs
             if was_seen_in_queue or total_elapsed >= 5.0:
-                for _ in range(5):
+                for _ in range(15):
                     time.sleep(1.0)
                     try:
                         history = make_request(f"/history/{prompt_id}", timeout=20)
@@ -336,7 +384,7 @@ def wait_for_prompt(
                             prompt_hist = history[prompt_id]
                             status = prompt_hist.get("status", {})
                             if status.get("status_str") == "error":
-                                return False, {"error": status.get("messages", "ComfyUI reported execution error")}
+                                return False, {"error": _format_exec_error(status)}
                             if status.get("completed", False) or (prompt_hist.get("outputs") and len(prompt_hist["outputs"]) > 0):
                                 return True, prompt_hist
                     except Exception:
@@ -347,6 +395,21 @@ def wait_for_prompt(
                 }
 
         time.sleep(poll_interval)
+
+
+def _format_exec_error(status: Dict[str, Any]) -> str:
+    """Flattens ComfyUI status messages (a list of [event, payload] pairs) into a readable string."""
+    msgs = status.get("messages")
+    if not msgs:
+        return "ComfyUI reported execution error"
+    try:
+        for ev in msgs:
+            if isinstance(ev, (list, tuple)) and len(ev) > 1 and ev[0] == "execution_error" and isinstance(ev[1], dict):
+                d = ev[1]
+                return f"ComfyUI execution error in node {d.get('node_type', '?')} ({d.get('node_id', '?')}): {d.get('exception_message', d)}"
+    except Exception:
+        pass
+    return f"ComfyUI reported execution error: {msgs}"
 
 
 def download_output_file(filename: str, subfolder: str = "", file_type: str = "output") -> bytes:
