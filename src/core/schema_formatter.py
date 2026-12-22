@@ -172,7 +172,7 @@ TOOL_CONSTRAINTS: Dict[str, List[str]] = {
     "video_generate": [
         "Requires either 'scenario_path' or inline 'video' and 'scenes' (or both for overlay merges).",
         "Technical parameters ('engine', 'model', 'steps', 'cfg', 'seed', 'ramp_latents', 'min_cfg', 'weight_dtype') must be placed in root '.image' and '.video' sections.",
-        "Multi-block scenes require sequential duration constraints (prefix_duration + clip_duration < max_video_duration)."
+        "Multi-block scenes require sequential duration constraints (prefix_duration + clip_duration must fit the engine's max_frames at the chosen fps)."
     ],
     "media_get_job": [
         "Parameter 'run_prefix' is REQUIRED.",

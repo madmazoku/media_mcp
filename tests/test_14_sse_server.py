@@ -105,6 +105,13 @@ class TestJsonRpcRobustness(unittest.TestCase):
         res2 = media_mcp.handle_jsonrpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": None})
         self.assertIn("result", res2)
 
+    def test_ping_returns_empty_result_and_initialize_reports_package_version(self):
+        from core import __version__
+        self.assertEqual(media_mcp.handle_jsonrpc({"jsonrpc": "2.0", "id": 7, "method": "ping"}),
+                         {"jsonrpc": "2.0", "id": 7, "result": {}})
+        init = media_mcp.handle_jsonrpc({"jsonrpc": "2.0", "id": 8, "method": "initialize", "params": {}})
+        self.assertEqual(init["result"]["serverInfo"]["version"], __version__)
+
     def test_bad_tool_name_type_is_tool_error_not_exception(self):
         res = media_mcp.handle_jsonrpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                                         "params": {"name": ["x"], "arguments": {}}})

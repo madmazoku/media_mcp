@@ -46,7 +46,6 @@ MEDIA_MCP_PORT: int = 7865
 MEDIA_MCP_HOST: str = "127.0.0.1"
 MEDIA_MCP_TOKEN: str = ""
 MEDIA_MCP_ALLOWED_ORIGINS: tuple = ()
-MAX_VIDEO_DURATION: float = 10.0
 FFMPEG_BIN: str = ""
 FFPROBE_BIN: str = ""
 
@@ -55,7 +54,7 @@ def _apply_config(data: Dict[str, Any]) -> None:
     global cfg_json, COMFY_URL, SD_WEBUI_URL, OUTPUT_DIR
     global OUTPUT_IMG_DIR, OUTPUT_VID_DIR, TEMP_DIR, WORKFLOWS_DIR
     global COMFY_DIR, COMFY_INPUT_DIR, COMFY_OUTPUT_DIR
-    global MEDIA_MCP_PORT, MAX_VIDEO_DURATION, FFMPEG_BIN, FFPROBE_BIN
+    global MEDIA_MCP_PORT, FFMPEG_BIN, FFPROBE_BIN
     global MEDIA_MCP_HOST, MEDIA_MCP_TOKEN, MEDIA_MCP_ALLOWED_ORIGINS
 
     # Validate BEFORE assigning: an invalid file must never leave half-applied (configured-looking) state.
@@ -84,9 +83,6 @@ def _apply_config(data: Dict[str, Any]) -> None:
     MEDIA_MCP_HOST = str(cfg_json.get("media_mcp_host", "127.0.0.1"))
     MEDIA_MCP_TOKEN = str(cfg_json.get("media_mcp_token", ""))
     MEDIA_MCP_ALLOWED_ORIGINS = tuple(str(o).rstrip("/") for o in cfg_json.get("media_mcp_allowed_origins", []))
-
-    # Single-pass block diffusion window
-    MAX_VIDEO_DURATION = float(cfg_json.get("max_video_duration", 10.0))
 
     # Binaries: explicit config takes precedence, fallback to system PATH via shutil.which
     cfg_ffmpeg = cfg_json.get("ffmpeg_bin")

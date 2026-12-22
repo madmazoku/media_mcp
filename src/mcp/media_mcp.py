@@ -25,7 +25,7 @@ SRC_DIR = Path(__file__).resolve().parent.parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from core import config
+from core import config, __version__
 from core.tools import (
     execute_tool,
     get_tools_list,
@@ -136,10 +136,12 @@ def handle_jsonrpc(req: dict) -> Optional[dict]:
                 },
                 "serverInfo": {
                     "name": "media-mcp",
-                    "version": "2.0.0"
+                    "version": __version__
                 }
             }
         }
+    elif method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}} if msg_id is not None else None
     elif method == "notifications/initialized":
         return None
     elif method == "tools/list":

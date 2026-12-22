@@ -71,7 +71,7 @@
       "type": "number",
       "exclusiveMinimum": 0,
       "default": 10.0,
-      "description": "Maximum single-pass block diffusion duration (prefix_duration + clip_duration) in seconds"
+      "description": "Deprecated and ignored (kept so existing config files stay valid). Block length is limited per engine by its max_frames."
     }
   }
 }
