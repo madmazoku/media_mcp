@@ -22,7 +22,7 @@ from .. import comfy_client
 from .. import a1111_client
 from .. import discovery
 from .. import lora_inspector
-from .base import BaseGenerator, ImageRequest, GenerationResult, snap_to_16, snap_to_step
+from .base import normalize_lora_name, get_lora_strength, BaseGenerator, ImageRequest, GenerationResult, snap_to_16, snap_to_step
 
 
 def log(msg: str):
@@ -198,8 +198,8 @@ class SdxlImageGenerator(BaseImageGenerator):
         if request.loras:
             lora_tags = []
             for item in request.loras:
-                l_name = item.get("name", "").strip()
-                l_strength = float(item.get("strength", 0.8))
+                l_name = str(item.get("name") or "").strip()
+                l_strength = get_lora_strength(item, 0.8)
                 if l_name and l_name.lower() not in ("none", "disabled", "false", ""):
                     base_name = l_name[:-12] if l_name.endswith(".safetensors") else l_name
                     lora_tags.append(f"<lora:{base_name}:{l_strength}>")
@@ -485,10 +485,10 @@ class Flux1ImageGenerator(BaseImageGenerator):
         if request.loras:
             lora_node_id = 20
             for lora_entry in request.loras:
-                l_name = lora_entry.get("name", "").strip()
-                l_strength = float(lora_entry.get("strength", 0.8))
+                l_name = str(lora_entry.get("name") or "").strip()
+                l_strength = get_lora_strength(lora_entry, 0.8)
                 if l_name and l_name.lower() not in ("none", "disabled", "false", ""):
-                    lora_fn = l_name if l_name.endswith(".safetensors") else f"{l_name}.safetensors"
+                    lora_fn = normalize_lora_name(l_name)
                     node_key = str(lora_node_id)
                     wf[node_key] = {
                         "class_type": "LoraLoaderModelOnly",
@@ -819,10 +819,10 @@ class Flux2ImageGenerator(BaseImageGenerator):
         if request.loras:
             lora_node_id = 1030
             for lora_entry in request.loras:
-                l_name = lora_entry.get("name", "").strip()
-                l_strength = float(lora_entry.get("strength", 0.8))
+                l_name = str(lora_entry.get("name") or "").strip()
+                l_strength = get_lora_strength(lora_entry, 0.8)
                 if l_name and l_name.lower() not in ("none", "disabled", "false", ""):
-                    lora_fn = l_name if l_name.endswith(".safetensors") else f"{l_name}.safetensors"
+                    lora_fn = normalize_lora_name(l_name)
                     node_key = str(lora_node_id)
                     wf[node_key] = {
                         "class_type": "LoraLoaderModelOnly",
@@ -1088,10 +1088,10 @@ class SdxlComfyImageGenerator(BaseImageGenerator):
         if request.loras:
             lora_node_id = 20
             for lora_entry in request.loras:
-                l_name = lora_entry.get("name", "").strip()
-                l_strength = float(lora_entry.get("strength", 0.8))
+                l_name = str(lora_entry.get("name") or "").strip()
+                l_strength = get_lora_strength(lora_entry, 0.8)
                 if l_name and l_name.lower() not in ("none", "disabled", "false", ""):
-                    lora_fn = l_name if l_name.endswith(".safetensors") else f"{l_name}.safetensors"
+                    lora_fn = normalize_lora_name(l_name)
                     node_key = str(lora_node_id)
                     wf[node_key] = {
                         "class_type": "LoraLoader",
@@ -1403,10 +1403,10 @@ class Krea2ImageGenerator(BaseImageGenerator):
         if request.loras:
             lora_node_id = 20
             for lora_entry in request.loras:
-                l_name = lora_entry.get("name", "").strip()
-                l_strength = float(lora_entry.get("strength", 0.8))
+                l_name = str(lora_entry.get("name") or "").strip()
+                l_strength = get_lora_strength(lora_entry, 0.8)
                 if l_name and l_name.lower() not in ("none", "disabled", "false", ""):
-                    lora_fn = l_name if l_name.endswith(".safetensors") else f"{l_name}.safetensors"
+                    lora_fn = normalize_lora_name(l_name)
                     node_key = str(lora_node_id)
                     wf[node_key] = {
                         "class_type": "LoraLoaderModelOnly",

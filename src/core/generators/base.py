@@ -19,6 +19,26 @@ def snap_to_step(dim: int, step: int = 16, default: int = 1024) -> int:
         return default
 
 
+LORA_FILE_EXTENSIONS = (".safetensors", ".pt", ".pth", ".ckpt", ".bin")
+
+
+def normalize_lora_name(name: Any) -> str:
+    """
+    Converts a user/discovery LoRA name into the ComfyUI `lora_name` value: POSIX separators (ComfyUI lists
+    sub-folder LoRAs as 'folder/name.ext') and '.safetensors' appended only when no known extension is present.
+    """
+    n = str(name or "").strip().replace("\\", "/")
+    if n.lower().endswith(LORA_FILE_EXTENSIONS):
+        return n
+    return f"{n}.safetensors"
+
+
+def get_lora_strength(entry: Dict[str, Any], default: float) -> float:
+    """Reads a LoRA strength tolerating missing/null values."""
+    val = entry.get("strength") if isinstance(entry, dict) else None
+    return float(default if val is None else val)
+
+
 def snap_to_16(dim: int, default: int = 1024) -> int:
     return snap_to_step(dim, step=16, default=default)
 

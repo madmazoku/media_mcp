@@ -20,7 +20,7 @@ from .. import config
 from .. import comfy_client
 from .. import discovery
 from .. import lora_inspector
-from .base import BaseGenerator, VideoRequest, GenerationResult, snap_to_16, snap_to_32, snap_to_step
+from .base import normalize_lora_name, get_lora_strength, BaseGenerator, VideoRequest, GenerationResult, snap_to_16, snap_to_32, snap_to_step
 
 
 def log(msg: str):
@@ -374,9 +374,9 @@ class BaseWanVideoGenerator(BaseVideoGenerator):
             if not isinstance(lora_entry, dict):
                 continue
             l_name = str(lora_entry.get("name") or "").strip()
-            l_strength = float(lora_entry.get("strength", 0.8))
+            l_strength = get_lora_strength(lora_entry, 0.8)
             if l_name and l_name.lower() not in ("none", "disabled", "false", ""):
-                lora_fn = l_name if l_name.endswith(".safetensors") else f"{l_name}.safetensors"
+                lora_fn = normalize_lora_name(l_name)
                 h_key = f"user_lora_high_{idx}"
                 l_key = f"user_lora_low_{idx}"
                 wf[h_key] = {
@@ -1111,9 +1111,9 @@ class LtxVideoGenerator(BaseVideoGenerator):
             if not isinstance(lora_entry, dict):
                 continue
             l_name = str(lora_entry.get("name") or "").strip()
-            l_strength = float(lora_entry.get("strength", 0.8))
+            l_strength = get_lora_strength(lora_entry, 0.8)
             if l_name and l_name.lower() not in ("none", "disabled", "false", ""):
-                lora_fn = l_name if l_name.endswith(".safetensors") else f"{l_name}.safetensors"
+                lora_fn = normalize_lora_name(l_name)
                 u_key = f"user_lora_{idx}"
                 wf[u_key] = {
                     "inputs": {
@@ -1646,9 +1646,9 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
             lora_idx = 1
             for lora_entry in request.loras:
                 l_name = str(lora_entry.get("name") or "").strip()
-                l_strength = float(lora_entry.get("strength") if lora_entry.get("strength") is not None else 1.0)
+                l_strength = get_lora_strength(lora_entry, 1.0)
                 if l_name and l_name.lower() not in ("none", "disabled", "false", ""):
-                    lora_fn = l_name if l_name.endswith(".safetensors") else f"{l_name}.safetensors"
+                    lora_fn = normalize_lora_name(l_name)
                     node_key = f"lora_{lora_idx}"
                     wf[node_key] = {
                         "class_type": "LoraLoaderModelOnly",

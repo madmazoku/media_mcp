@@ -6,11 +6,18 @@ Fast safetensors binary header parser (<0.5ms) for extracting model/LoRA archite
 activation trigger words, and 5D latent tensor dimensions without loading weights or requiring torch.
 """
 
+import os
 import sys
 import json
 import struct
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
+
+# Header cache keyed by (path, mtime_ns, size): discovery re-reads the same headers many times per call
+# (one pass per engine) and the ComfyUI tree normally lives on a slow network share.
+_HEADER_CACHE: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+_HEADER_CACHE_MAX = 4096
+_SIDECAR_MAX_BYTES = 1_000_000
 
 
 def log(msg: str):
@@ -27,16 +34,27 @@ def read_safetensors_header(filepath: str) -> Dict[str, Any]:
     if not filepath or not Path(filepath).is_file():
         return {}
     try:
+        st = os.stat(filepath)
+        cache_key = (str(filepath), st.st_mtime_ns, st.st_size)
+        cached = _HEADER_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
         with open(filepath, "rb") as f:
             header_bytes = f.read(8)
             if len(header_bytes) < 8:
                 return {}
             header_len = struct.unpack("<Q", header_bytes)[0]
-            if header_len <= 0 or header_len > 50_000_000:
+            # Bounds: non-empty, <= 50 MB and fully contained in the file (truncated/hostile headers are rejected)
+            if header_len <= 0 or header_len > 50_000_000 or header_len > st.st_size - 8:
                 return {}
             header_json = f.read(header_len).decode("utf-8", errors="replace")
             parsed = json.loads(header_json)
-            return parsed if isinstance(parsed, dict) else {}
+            if not isinstance(parsed, dict):
+                return {}
+        if len(_HEADER_CACHE) >= _HEADER_CACHE_MAX:
+            _HEADER_CACHE.pop(next(iter(_HEADER_CACHE)))
+        _HEADER_CACHE[cache_key] = parsed
+        return dict(parsed)
     except Exception as ex:
         log(f"Warning: Failed to read safetensors header from {Path(filepath).name}: {ex}")
         return {}
@@ -87,7 +105,8 @@ def extract_triggers_from_metadata(meta: Dict[str, Any], filepath: str = "") -> 
         meta = {}
 
     # 1. Direct trained words list in safetensors metadata
-    for key in ("ss_trained_words", "dataset_trigger_words", "trainedWords", "trigger_words"):
+    for key in ("ss_trained_words", "dataset_trigger_words", "trainedWords", "trigger_words",
+                "modelspec.trigger_phrase", "activation_text"):
         val = meta.get(key)
         if val:
             if isinstance(val, str):
@@ -95,6 +114,8 @@ def extract_triggers_from_metadata(meta: Dict[str, Any], filepath: str = "") -> 
                     val = json.loads(val)
                 except Exception:
                     val = [t.strip() for t in val.split(",") if t.strip()]
+            if isinstance(val, str):  # JSON-encoded plain string
+                val = [val]
             if isinstance(val, list):
                 for w in val:
                     ws = str(w).strip()
@@ -134,6 +155,8 @@ def extract_triggers_from_metadata(meta: Dict[str, Any], filepath: str = "") -> 
         for sidecar in (p.with_suffix(".civitai.info"), p.with_suffix(".json")):
             if sidecar.is_file():
                 try:
+                    if sidecar.stat().st_size > _SIDECAR_MAX_BYTES:
+                        continue
                     side_data = json.loads(sidecar.read_text(encoding="utf-8", errors="replace"))
                     if isinstance(side_data, dict):
                         for k in ("trainedWords", "triggerWords", "activation text", "triggers"):
@@ -181,8 +204,8 @@ def detect_checkpoint_engine(filepath_or_name: Any) -> str:
 
 
 def clear_cache() -> None:
-    """No-op cache clearer for test suite compatibility."""
-    return None
+    """Drops all cached safetensors headers (call after model files were added/replaced)."""
+    _HEADER_CACHE.clear()
 
 
 def detect_lora_architecture(

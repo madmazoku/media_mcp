@@ -35,6 +35,7 @@ def log(msg: str):
 IMAGE_ENGINES = ("sdxl", "sdxl-comfy", "flux1", "flux2", "krea2")
 VIDEO_ENGINES = ("wan-fast", "wan-full", "ltx", "hunyuan")
 
+_MAX_PATTERN_LEN = 200  # user-supplied regex runs over every LoRA name/trigger: keep it small
 _WAN_HIGH_LOW_RGX = re.compile(r"([_-]?)(high|low)(_noise)?(?=[_.-])", re.IGNORECASE)
 
 
@@ -62,6 +63,16 @@ def _classify_comfy_model(rel_name: str, subdirs: Tuple[str, ...] = ("unet", "di
         if header:
             return detect_model_architecture_from_header(header, filepath=full_path)
     return detect_checkpoint_architecture(rel_name)
+
+
+def _lora_display_name(rel_name: str) -> str:
+    """
+    ComfyUI lists sub-folder LoRAs as 'folder\\name.ext'. The public name keeps the folder (POSIX separators) so the
+    workflow resolves to the real file and equal stems in different folders stay distinct; the '.safetensors'
+    extension is omitted (other extensions are kept so the generator does not append a wrong one).
+    """
+    n = str(rel_name).replace("\\", "/")
+    return n[:-len(".safetensors")] if n.lower().endswith(".safetensors") else n
 
 
 def _derive_wan_bundle_name(filename: str) -> Optional[Tuple[str, str]]:
@@ -140,21 +151,39 @@ def resolve_wan_model_bundle(model_or_bundle: str, available_unets: Optional[Lis
             if target in (h_file, l_file):
                 return h_file, l_file
 
-    # Deterministic offline resolution (when ComfyUI is not queried or in unit tests)
+    # Deterministic name derivation (offline / unit tests, or the exact pair of an explicit high/low name)
+    high_f, low_f = _derive_wan_pair(target)
+
+    if available_unets:
+        # ComfyUI answered but the model is not installed: fail now with a clear message instead of submitting
+        # an invented file name that ComfyUI rejects with an obscure "Value not in list" error.
+        missing = [n for n in dict.fromkeys((high_f, low_f)) if n not in available_unets]
+        if missing:
+            raise ValueError(
+                f"Wan model '{target}' was not found in ComfyUI (missing: {', '.join(missing)}). "
+                "Check the name with media_get_models."
+            )
+    return high_f, low_f
+
+
+def _swap_wan_role(match: "re.Match", new_role: str) -> str:
+    """Replaces a high/low token keeping the original letter case (HIGH/LOW vs high/low) for case-sensitive file systems."""
+    old = match.group(2)
+    role = new_role.upper() if old.isupper() else (new_role.capitalize() if old[:1].isupper() else new_role)
+    return f"{match.group(1)}{role}{match.group(3) or ''}"
+
+
+def _derive_wan_pair(target: str) -> Tuple[str, str]:
     parsed = _derive_wan_bundle_name(target)
     if parsed is not None:
         _, role = parsed
         if role == "high":
-            low_f = _WAN_HIGH_LOW_RGX.sub(lambda m: f"{m.group(1)}low{m.group(3) or ''}", target, count=1)
-            return target, low_f
-        else:
-            high_f = _WAN_HIGH_LOW_RGX.sub(lambda m: f"{m.group(1)}high{m.group(3) or ''}", target, count=1)
-            return high_f, target
+            return target, _WAN_HIGH_LOW_RGX.sub(lambda m: _swap_wan_role(m, "low"), target, count=1)
+        return _WAN_HIGH_LOW_RGX.sub(lambda m: _swap_wan_role(m, "high"), target, count=1), target
 
     if "_i2v_" in target:
-        high_f = target.replace("_i2v_", "_i2v_high_noise_", 1)
-        low_f = target.replace("_i2v_", "_i2v_low_noise_", 1)
-        return high_f, low_f
+        return (target.replace("_i2v_", "_i2v_high_noise_", 1),
+                target.replace("_i2v_", "_i2v_low_noise_", 1))
 
     p = Path(target)
     ext = p.suffix or ".safetensors"
@@ -358,7 +387,7 @@ def get_loras_for_model(engine: str, model: str, pattern: Optional[str] = None) 
             raw_loras = []
 
         for l_name in raw_loras:
-            clean_name = Path(l_name).stem
+            clean_name = _lora_display_name(l_name)
             full_path = _locate_comfy_file(l_name, ("loras",))
             header = read_safetensors_header(full_path) if full_path else {}
             meta = header.get("__metadata__", {}) if isinstance(header, dict) else {}
@@ -417,6 +446,8 @@ def get_loras_for_model(engine: str, model: str, pattern: Optional[str] = None) 
         raise ValueError(f"Unsupported service '{gen_cls.service}' for engine '{engine}'")
 
     if pattern:
+        if len(pattern) > _MAX_PATTERN_LEN:
+            raise ValueError(f"Regex pattern is too long ({len(pattern)} > {_MAX_PATTERN_LEN} characters).")
         try:
             rgx = re.compile(pattern, re.IGNORECASE)
         except re.error as ex:
