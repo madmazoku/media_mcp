@@ -636,8 +636,8 @@ class TestVideoPipeline(unittest.TestCase):
             self.assertIn("ltx_end_guide", wf_ltx)
             self.assertEqual(wf_ltx["ltx_end_guide"]["class_type"], "LTXVAddGuide")
             self.assertEqual(wf_ltx["ltx_end_guide"]["inputs"]["frame_idx"], -1)
-            self.assertIn("ltx_crop_guides", wf_ltx)
-            self.assertEqual(wf_ltx["ltx_crop_guides"]["class_type"], "LTXVCropGuides")
+            self.assertIn("crop_guides", wf_ltx)
+            self.assertEqual(wf_ltx["crop_guides"]["class_type"], "LTXVCropGuides")
 
         # 6. Pre-flight check: runtime references $anchor / $start in scene anchor_image are forbidden
         anchor_ref_scen = {
@@ -774,7 +774,7 @@ class TestVideoPipeline(unittest.TestCase):
 
     def test_09_multipliers_post_processing_and_frame_based_limits(self):
         """Verify fps_multiplier (RIFE VFI), size_multiplier (ImageScale Lanczos), and frame-based limits."""
-        from core.generators import snap_to_16, snap_to_32
+        from core.generators import snap_to_16
 
         # 1. Timing validation respecting ENGINE_MAX_FRAMES
         # Wan: max_frames=97.
@@ -932,8 +932,9 @@ class TestVideoPipeline(unittest.TestCase):
         self.assertIn("scale_core", wf_ltx)
         self.assertEqual(wf_ltx["scale_core"]["class_type"], "ImageScale")
         self.assertEqual(wf_ltx["scale_core"]["inputs"]["upscale_method"], "lanczos")
-        expected_w_ltx = snap_to_32(int(round(832 * 1.5)))
-        expected_h_ltx = snap_to_32(int(round(480 * 1.5)))
+        # LTX snaps the requested size to its two-pass stride first, then applies size_multiplier and snaps again.
+        base_w_ltx, base_h_ltx = ltx_gen.snap_dimensions(832, 480)
+        expected_w_ltx, expected_h_ltx = ltx_gen.snap_dimensions(int(round(base_w_ltx * 1.5)), int(round(base_h_ltx * 1.5)))
         self.assertEqual(wf_ltx["scale_core"]["inputs"]["width"], expected_w_ltx)
         self.assertEqual(wf_ltx["scale_core"]["inputs"]["height"], expected_h_ltx)
         self.assertEqual(wf_ltx["create_video"]["inputs"]["fps"], 48)
