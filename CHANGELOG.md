@@ -36,6 +36,11 @@ Review fixes (code review of the whole project). Nothing in this release was exe
 - **LTX 2.3 rebuilt on the proven two-pass recipe** (same as the `audio_to_video` project): pass 1 at half resolution (`EmptyLTXVLatentVideo` + `LTXVEmptyLatentAudio` joined by `LTXVConcatAVLatent`, `LTXVImgToVideoInplace` 0.9 on the `LTXVPreprocess`-ed start image, distilled LoRA 0.7, cfg 1, 25 steps, `euler_ancestral`), `LTXVLatentUpsampler` x2, start image re-applied, pass 2 with `ManualSigmas` + `gradient_estimation`, then `VAEDecode`. The old single-pass workflow (cfg 3, LoRA 0.2, `LTXVAddGuide` start) produced hatching artifacts and a static background. All recipe values are defaults in `LtxVideoGenerator.resolve_components()` and can be overridden through settings. Final size is a multiple of 64 (832x480 becomes 832x448). Tested on a live server with `ltx-2.3-22b-dev-fp8`, `ltx-2.3-22b-dev`, `sulphur_dev_bf16_model` and `sulphur_dev_model_fp8mixed`.
 - LTX cannot chain through latents (`supports_latent_prefix = False`): `overlap > 0` is ignored with a warning and blocks chain through the tail image; `prefix_latent_path` is refused. The in-canvas `LTXLatentPrefixToVideo` node is no longer used by the generator.
 - LTX model classification: a bare `scale_shift_table` key no longer marks a model as `ltx` (ACE-Step audio checkpoints were listed as LTX); structure markers are `adaln_single`, `patchify_proj` or `transformer_blocks.0.attn1` with `caption_projection`.
+- Scenario `fps` defaults to the engine's native rate (16 Wan, 24 LTX/Hunyuan) instead of a fixed 16; the schema no longer declares a misleading default.
+- Classification is structure-first: a readable header that matches no strategy is reported as `unknown` (not guessed as SDXL); LoRA tensor evidence (SDXL `lora_te*`, FLUX.1/2 hidden size, Krea 2 layouts) decides before metadata and file names for SDXL, SDXL-Comfy and FLUX.1.
+- A1111 checkpoint switching compares names exactly (hash suffix, extension, case and path separators normalised) instead of by substring, so `pony` no longer matches `ponyRealism_v2`.
+- MCP: `ping` is answered, `initialize` reports the real package version (was a hardcoded `2.0.0`).
+- The unenforced `max_video_duration` setting is gone from the code and docs (the schema keeps it as a deprecated, ignored key so existing configs stay valid).
 - SSE server stays quiet when a client drops the connection (`BrokenPipe` / `ConnectionReset` / `ConnectionAborted`) instead of printing a traceback.
 
 ### Changed
@@ -44,9 +49,11 @@ Review fixes (code review of the whole project). Nothing in this release was exe
 
 ### Removed
 - Orphan `schemas/image_spec.json`.
+- `LTXLatentPrefixToVideo` custom node (`ltx_latent_nodes.py`): LTX no longer chains through latents. Restart ComfyUI to drop it from the node list.
+- Dead helpers: `comfy_client.copy_to_comfy_input`, `tools.TOOL_REGISTRY` and `lora_inspector.read_safetensors_metadata`.
 
 ### Tests
-- New: `test_11_ffmpeg_engine`, `test_12_comfy_client`, `test_13_interrupt_and_jobs`, `test_14_sse_server`, `test_15_discovery_names`, `test_16_image_engine_robustness`, `test_17_lora_classification`, `test_18_schema_engine_parity`, `test_19_video_timing`, `test_20_gpu_lock`, `test_21_flux2_klein_base`.
+- New: `test_11_ffmpeg_engine`, `test_12_comfy_client`, `test_13_interrupt_and_jobs`, `test_14_sse_server`, `test_15_discovery_names`, `test_16_image_engine_robustness`, `test_17_lora_classification`, `test_18_schema_engine_parity`, `test_19_video_timing`, `test_20_gpu_lock`, `test_21_flux2_klein_base`, `test_22_a1111_checkpoint_match`.
 
 ### Known gaps (not addressed)
 `GpuLock` only guards processes sharing the same output directory; Klein 9B base VAE (the official 9B template names `full_encoder_small_decoder.safetensors`) is left at `flux2-vae.safetensors`.
