@@ -299,9 +299,10 @@ class TestHunyuanAndSdxlComfyGenerators(unittest.TestCase):
         wf = captured["wf"]
         self.assertNotIn("start_image", wf["hunyuan_i2v"]["inputs"])
         self.assertNotIn("load_image", wf)
-        self.assertEqual(wf["hunyuan_latent_prefix"]["class_type"], "LTXLatentPrefixToVideo")
+        self.assertEqual(wf["hunyuan_latent_prefix"]["class_type"], "HunyuanLatentPrefixToVideo")
         self.assertEqual(wf["hunyuan_latent_prefix"]["inputs"]["latent"], ["hunyuan_i2v", 2])
-        self.assertEqual(wf["sampler"]["inputs"]["latent_image"], ["hunyuan_latent_prefix", 0])
+        self.assertEqual(wf["sampler"]["inputs"]["positive"], ["hunyuan_latent_prefix", 0])
+        self.assertEqual(wf["sampler"]["inputs"]["latent_image"], ["hunyuan_latent_prefix", 2])
         self.assertEqual(wf["hunyuan_adain_latent"]["inputs"]["reference"], ["load_prefix_latent", 0])
         self.assertEqual(wf["vae_decode"]["inputs"]["samples"], ["hunyuan_adain_latent", 0])
         self.assertEqual(wf["cut_tail_latent"]["inputs"]["samples"], ["hunyuan_adain_latent", 0])

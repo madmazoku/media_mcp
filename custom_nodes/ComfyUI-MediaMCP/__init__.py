@@ -2,6 +2,7 @@ import importlib
 from pathlib import Path
 from . import wan_latent_nodes
 from . import ltx_latent_nodes
+from .hunyuan_latent_nodes import HunyuanLatentPrefixToVideo
 
 _LAST_MTIME_WAN = 0.0
 _LAST_MTIME_LTX = 0.0
@@ -97,6 +98,7 @@ NODE_CLASS_MAPPINGS = {
     "WanLatentPrefixLock": WanLatentPrefixLock,
     "WanLatentPrefixRestore": WanLatentPrefixRestore,
     "LTXLatentPrefixToVideo": LTXLatentPrefixToVideo,
+    "HunyuanLatentPrefixToVideo": HunyuanLatentPrefixToVideo,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -104,6 +106,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "WanLatentPrefixLock": "Wan 2.2 Latent Prefix Lock (Media-MCP)",
     "WanLatentPrefixRestore": "Wan 2.2 Latent Prefix Restore (Media-MCP)",
     "LTXLatentPrefixToVideo": "LTX-2.3 Latent Prefix To Video (Media-MCP)",
+    "HunyuanLatentPrefixToVideo": "HunyuanVideo 1.5 Latent Prefix To Video (Media-MCP)",
 }
 
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]

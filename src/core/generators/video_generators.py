@@ -1432,7 +1432,7 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
     default_fps = 24
     max_frames = 129
     native_horizon_frames = 81
-    supports_latent_prefix = True  # in-canvas latent prefix (LTXLatentPrefixToVideo is channel-agnostic) + AdaIN
+    supports_latent_prefix = True  # in-canvas latent prefix (HunyuanLatentPrefixToVideo node) + AdaIN
 
     @classmethod
     def resolve_components(
@@ -1621,7 +1621,7 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
         }
         if has_prefix_latent:
             # The block starts from the previous block's tail latent pinned in the canvas (no VAE re-encode)
-            log(f"Configuring IN-CANVAS LATENT PREFIX for Hunyuan (LTXLatentPrefixToVideo + LTXVAdainLatent): {prefix_latent_name}")
+            log(f"Configuring IN-CANVAS LATENT PREFIX for Hunyuan (HunyuanLatentPrefixToVideo + LTXVAdainLatent): {prefix_latent_name}")
             wf["load_prefix_latent"] = {"class_type": "LoadLatent", "inputs": {"latent": prefix_latent_name}}
         else:
             wf.update({
@@ -1666,19 +1666,25 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
         }
 
         canvas_latent = ["hunyuan_i2v", 2]
+        cond_node = "hunyuan_i2v"
         if has_prefix_latent:
+            # Conditioning concat image/mask are built from the prefix latent itself and the prefix is pinned in the canvas
             wf["hunyuan_latent_prefix"] = {
-                "class_type": "LTXLatentPrefixToVideo",
-                "inputs": {"latent": canvas_latent, "prefix_latent": ["load_prefix_latent", 0], "strength": 1.0}
+                "class_type": "HunyuanLatentPrefixToVideo",
+                "inputs": {
+                    "positive": ["hunyuan_i2v", 0], "negative": ["hunyuan_i2v", 1], "latent": canvas_latent,
+                    "prefix_latent": ["load_prefix_latent", 0], "strength": 1.0
+                }
             }
-            canvas_latent = ["hunyuan_latent_prefix", 0]
+            canvas_latent = ["hunyuan_latent_prefix", 2]
+            cond_node = "hunyuan_latent_prefix"
 
         wf["sampler"] = {
             "class_type": "KSampler",
             "inputs": {
                 "model": ["model_sampling", 0],
-                "positive": ["hunyuan_i2v", 0],
-                "negative": ["hunyuan_i2v", 1],
+                "positive": [cond_node, 0],
+                "negative": [cond_node, 1],
                 "latent_image": canvas_latent,
                 "seed": seed,
                 "steps": steps,
