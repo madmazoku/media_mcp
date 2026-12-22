@@ -6,6 +6,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Each release version `0.<N>.0` directly corresponds to task **AI-<N>**.
 
+## [0.20.0] - 2026-12-22 (AI-20)
+
+Review fixes (code review of the whole project). Nothing in this release was executed by the author; run the full test suite before merging.
+
+### Security
+- SSE server binds to `127.0.0.1` by default (new config keys `media_mcp_host`, `media_mcp_token`, `media_mcp_allowed_origins`; `--host=` flag). Optional bearer token, `Origin` allow-list (DNS-rebinding guard), `Content-Type: application/json` enforced (415), 10 MiB body cap, media file serving limited to the artifact directories and an extension allow-list.
+
+### Fixed
+- LTX prefix-lock ramp no longer collapses to a constant (`torch.linspace(...)[1:-1]`).
+- Hunyuan: `ImageScale` input name, RIFE interpolation node restored, null-safe LoRA parameters.
+- ffmpeg engine: no stdin hangs, timeouts, stderr tail in errors, `get_duration`/`extract_poster` raise instead of returning silent defaults, unique concat list with quote escaping and cleanup; poster failure is non-fatal.
+- ComfyUI client: abandoned prompts are cancelled (targeted `/interrupt` + queue delete), empty-body responses tolerated, disk fallback only when ComfyUI is unresponsive and the file is stable, missing tail latent is refused.
+- Interrupt flag no longer leaks into the next job; `JobManager` refuses to overwrite queued/running jobs and cancels running jobs race-free.
+- HTTP `Range` parsing follows RFC 9110 (suffix ranges), `HEAD` support, per-session response routing, stdout newline normalisation.
+- LoRA names keep subfolders and dots (`media_get_loras` name == `loras[].name`); Wan pair derivation preserves case; missing Wan bundle raises a clear error; safetensors header cache keyed by (path, mtime, size) with working `clear_cache()`.
+- Native resolution keeps the requested aspect ratio (joint clamp + best grid neighbour); JSON `null` options fall back to defaults; backend errors become structured results; passive crop saved into the images directory; paths serialised as POSIX.
+- FLUX.1 / FLUX.2 / Klein / Krea 2 LoRA classification by tensor structure first; name heuristics are token-bounded (`xlabs`, `swan`, `_f16`, `database`).
+- `scenario.json` no longer forbids `loras` for `flux2`; example `mcp_image_generate_img2img.json` has the required `model`.
+- `tests/test_mcp_and_cli.py` was missing `import requests`.
+
+### Changed
+- Tool descriptions and docs (README, ARCHITECTURE, MODELS_AND_ENGINES) now cover `sdxl-comfy`, `krea2`, `hunyuan`, FLUX tensor ground truth, SSE security and the LoRA naming contract.
+
+### Removed
+- Orphan `schemas/image_spec.json`.
+
+### Tests
+- New: `test_11_ffmpeg_engine`, `test_12_comfy_client`, `test_13_interrupt_and_jobs`, `test_14_sse_server`, `test_15_discovery_names`, `test_16_image_engine_robustness`, `test_17_lora_classification`, `test_18_schema_engine_parity`.
+
+### Known gaps (not addressed)
+Klein *base* sampling profile, video timing validator vs runtime frame math, Hunyuan block chaining, partial scenario overlays, cross-process GPU lock, benchmark script hard-coded path.
+
 ## [0.19.0] - 2026-12-22 (AI-19)
 
 ### Added

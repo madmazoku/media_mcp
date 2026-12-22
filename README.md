@@ -140,7 +140,7 @@ media_mcp/
 ### 1. Генерация медиа
 - **`image_generate`** (`schemas/requests/image_generate.json`):
   - Принимает параметры генерации изображения:
-    - `engine` *(`"sdxl"` | `"sdxl-comfy"` | `"flux1"` | `"flux2"`, **обязателен**)*.
+    - `engine` *(`"sdxl"` | `"sdxl-comfy"` | `"flux1"` | `"flux2"` | `"krea2"`, **обязателен**)*.
     - `model` *(string, **обязателен**)*: имя файла модели/чекпоинта из `media_get_models`.
     - `prompt` *(string, **обязателен**)*: текстовый промпт (передаётся в модель без скрытых авто-префиксов).
     - `width`, `height` *(int, по умолчанию 1024x1024)*. Диффузия всегда выполняется в оптимальном разрешении ~1.0 MP (`native_width` x `native_height`) с тем же соотношением сторон, затем изображение приводится к целевому `(width, height)`.
@@ -168,7 +168,7 @@ media_mcp/
 
 ### 2. Инспекция и обнаружение моделей (Discovery)
 - **`media_get_models`** (`schemas/requests/media_get_models.json`):
-  - Опциональные фильтры: `type` (`"image"` | `"video"`), `engine` (`"sdxl"`, `"sdxl-comfy"`, `"flux1"`, `"flux2"`, `"wan-fast"`, `"wan-full"`, `"ltx"`, `"hunyuan"`).
+  - Опциональные фильтры: `type` (`"image"` | `"video"`), `engine` (`"sdxl"`, `"sdxl-comfy"`, `"flux1"`, `"flux2"`, `"krea2"`, `"wan-fast"`, `"wan-full"`, `"ltx"`, `"hunyuan"`).
   - Возвращает инвариантное дерево моделей (для `wan-fast` и `wan-full` парные файлы `high_noise` + `low_noise` группируются в канонический идентификатор бандла):
     ```json
     {

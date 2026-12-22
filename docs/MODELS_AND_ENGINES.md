@@ -1,6 +1,6 @@
 # Движки генерации, модели и LoRA (Models, Engines & LoRA Guide)
 
-Документ содержит подробный обзор поддерживаемых нейросетевых архитектур (`sdxl`, `flux1`, `flux2`, `wan-fast`, `wan-full`, `ltx`), автоматической классификации по заголовкам `.safetensors`, бандлов Wan 2.2 и правил совместимости LoRA.
+Документ содержит подробный обзор поддерживаемых нейросетевых архитектур (`sdxl`, `sdxl-comfy`, `flux1`, `flux2`, `krea2`, `wan-fast`, `wan-full`, `ltx`, `hunyuan`), автоматической классификации по заголовкам `.safetensors`, бандлов Wan 2.2 и правил совместимости LoRA.
 
 ---
 
@@ -11,11 +11,14 @@
 | Движок (`engine`) | Бэкенд | Архитектура нейросети | Шаги / Сэмплер | Guidance / CFG | Назначение и сильные стороны |
 | :--- | :---: | :--- | :---: | :---: | :--- |
 | **`sdxl`** | A1111 | UNet + dual CLIP (OpenCLIP + CLIP ViT-L) | 20–30 шагов<br>Euler a / DPM++ 2M Karras | `cfg = 5.0–7.0`<br>(дефолт: `5.5`) | Максимальная верность персонажным LoRA (Pony, Illustrious, SDXL), точный контроль анатомии и костюмов. |
-| **`flux1`** | ComfyUI | 12B Rectified Flow Matching DiT (4096 dim) | 20–30 шагов<br>euler | `guidance = 3.5`<br>(Distilled) | Фотореализм кожи, сложная многообъектная композиция, точный рендеринг текста. |
-| **`flux2`** | ComfyUI | 9B Flow Matching DiT (FLUX.2 Klein, 3072 dim) | 20–28 шагов<br>euler | `guidance = 3.5` | Высокая скорость, нецензурированные модели семейства FLUX.2 Klein (9B), поддержка специализированных FLUX.2 LoRA. |
+| **`sdxl-comfy`** | ComfyUI | SDXL UNet + dual CLIP через ComfyUI | 20–30 шагов<br>euler / dpmpp_2m | `cfg = 5.0–7.0` | SDXL/Pony без Automatic1111: те же LoRA и модели, нативные ноды ComfyUI. |
+| **`krea2`** | ComfyUI | Krea 2 DiT (Qwen3-VL text encoder) | Turbo: 8 шагов<br>Raw: 50 шагов | Turbo `cfg = 1.0`<br>Raw `cfg = 3.5` | Профиль выбирается по токену `raw`/`base` в имени файла, иначе Turbo. |
+| **`flux1`** | ComfyUI | 12B Rectified Flow Matching DiT (3072 dim) | 20–30 шагов<br>euler | `guidance = 3.5`<br>(Distilled) | Фотореализм кожи, сложная многообъектная композиция, точный рендеринг текста. |
+| **`flux2`** | ComfyUI | Flow Matching DiT (FLUX.2 dev 6144 dim / Klein 9B 4096 dim / Klein 4B 3072 dim) | 20–28 шагов<br>euler | `guidance = 3.5` | Высокая скорость, нецензурированные модели семейства FLUX.2 Klein (9B), поддержка специализированных FLUX.2 LoRA. |
 | **`wan-fast`** | ComfyUI | 14B Spatiotemporal Dual-Expert DiT + LightX2V 4-Step LoRA | 4 шага (2+2)<br>euler | `cfg = 1.0` | **Продакшн-движок видео по умолчанию.** Ультра-быстрый рендеринг с двухфазным переключением экспертов (`high_noise` $\to$ `low_noise`). |
 | **`wan-full`** | ComfyUI | 14B Spatiotemporal Dual-Expert DiT (Full Steps) | 20–30 шагов (10+10)<br>euler | `cfg = 3.5`<br>+ Temporal Ramp | Референсный кинематографический видеорендеринг максимальной детализации без ускоряющих дистилляционных LoRA. |
 | **`ltx`** | ComfyUI | LTX-Video DiT | 20–30 шагов<br>euler | `cfg = 3.0–3.5` | Видеомодель с $8\times$ временным сжатием VAE (128 латентных каналов) и 5D префиксным чейнингом. |
+| **`hunyuan`** | ComfyUI | HunyuanVideo 1.5 I2V | см. `schemas/scenario.json` | — | Видео с пост-обработкой RIFE и масштабированием. |
 
 ---
 
@@ -23,7 +26,10 @@
 
 ### Бинарная инспекция `.safetensors` (`<0.5ms` на файл):
 Вместо ненадёжного угадывания архитектуры только по подстрокам в имени файла, модуль `src/core/lora_inspector.py` (`read_safetensors_header` и `detect_checkpoint_engine`) читает JSON-заголовок `.safetensors` и анализирует ключи и размерности тензоров:
-- Наличие `double_blocks.0.img_attn.qkv.weight` с размерностью `3072` однозначно идентифицирует **`flux2`** (FLUX.2 Klein 9B), а с размерностью `4096` — **`flux1`** (FLUX.1 Dev 12B).
+- Семейство FLUX различается по структуре (значения сняты с реальных чекпоинтов): **FLUX.1** — hidden `3072`, double-блоки `0..18`, single `0..37`; **FLUX.2 Klein 4B** — `3072`, double `0..4`, single `0..19`; **Klein 9B** — `4096`, `0..7` / `0..23`; **FLUX.2 dev** — `6144`, `0..7` / `0..47`. Модели и LoRA FLUX.2 дополнительно содержат тензоры `*stream_modulation*`.
+- **`krea2`** определяется по ключам `blocks.N.attn.{gate,wq,wk,wv,wo}` и `txtfusion.*`; LoRA — в форматах kohya (`lora_unet_blocks_N_attn_*`), ComfyUI/LoKr (`diffusion_model.blocks.N.attn.*`) и diffusers (`transformer.text_fusion.*`).
+- Эвристики по имени файла используются только как запасной вариант и сравнивают **токены**, а не подстроки (`xlabs` не считается SDXL, `swan` — Wan, `_f16` — `_f1`).
+- Имя LoRA в ответе `media_get_loras` — путь относительно каталога `loras` с `/` как разделителем и без суффикса `.safetensors` (подпапки сохраняются, точки в имени не обрезаются); это же имя принимается в поле `loras[].name`.
 - Наличие `patch_embedding.weight` (5D conv) идентифицирует семейство **Wan 2.2** (`wan`).
 - Наличие `scale_shift_table` / `adaln_single` идентифицирует **`ltx`**.
 - Наличие `conditioner.embedders.1` идентифицирует **`sdxl`**.
@@ -72,7 +78,7 @@ graph TD
 ```
 
 ### Извлечение триггерных слов для A1111 и ComfyUI:
-Инспектор `inspect_lora_file` извлекает триггерные слова для всех движков (`sdxl`, `flux1`, `flux2`, `wan-fast`, `wan-full`, `ltx`) из двух источников:
+Инспектор `inspect_lora_file` извлекает триггерные слова для всех движков (`sdxl`, `sdxl-comfy`, `flux1`, `flux2`, `krea2`, `wan-fast`, `wan-full`, `ltx`, `hunyuan`) из двух источников:
 1. Метаданные `__metadata__` внутри `.safetensors` (`ss_tag_frequency`, `modelspec.trigger_phrase`, `trigger_words`, `activation_text`).
 2. Соседние sidecar-файлы в каталоге `loras/` (`<stem>.json`, `<stem>.civitai.info`, `<name>.civitai.info` — поля `trainedWords`, `activation text`, `triggerWords`).
 

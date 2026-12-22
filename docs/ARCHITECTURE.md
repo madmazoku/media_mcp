@@ -65,6 +65,7 @@ flowchart TD
 - **CLI (`bin/cli.cmd` / `src/cli.py`):** предназначен для ручного тестирования, скриптов автоматизации и пакетной обработки. Поддерживает передачу параметров через `--payload <path.json>`, `--stdin`, инлайн `--<key> <val>` и генерацию терминальной справки (`bin/cli.cmd image_generate --help`).
 - **Stdio MCP (`bin/run_media_stdio.cmd` / `src/mcp/media_mcp.py`):** стандартный транспорт для интеграции с AI-ассистентами (Antigravity, Cursor, Claude Desktop) по протоколу Model Context Protocol.
 - **SSE Transport (`bin/run_media_sse.cmd` / `src/mcp/media_mcp.py --sse`):** HTTP Server-Sent Events транспорт для сетевых сценариев (Open-WebUI) и прямого стриминга медиа-файлов по HTTP Range запросам (`/images/`, `/videos/`).
+  - **Безопасность SSE:** по умолчанию сервер слушает только `127.0.0.1` (ключ `media_mcp_host`, либо `--host=`); для доступа из сети задайте `media_mcp_host` явно и `media_mcp_token` — тогда каждый запрос должен нести `Authorization: Bearer <token>`. Заголовок `Origin` проверяется по списку `media_mcp_allowed_origins` (защита от DNS-rebinding). Тело POST должно быть `application/json` и не больше 10 MiB; раздача файлов ограничена каталогом артефактов и списком расширений. Все три ключа описаны в `schemas/config.json`.
 
 **Ключевое правило:** Все транспорты вызывают единую точку входа `execute_tool(tool_name, payload, progress_callback)` в `src/core/tools.py`.
 
