@@ -6,6 +6,7 @@ Polymorphic strategy implementations for SDXL / Pony (A1111), FLUX.1 Dev (ComfyU
 """
 
 from __future__ import annotations
+import re
 import json
 import sys
 import time
@@ -15,7 +16,7 @@ import base64
 import datetime
 import threading
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from .. import config
 from .. import comfy_client
@@ -23,6 +24,66 @@ from .. import a1111_client
 from .. import discovery
 from .. import lora_inspector
 from .base import normalize_lora_name, get_lora_strength, BaseGenerator, ImageRequest, GenerationResult, snap_to_16, snap_to_step
+
+# ---------------------------------------------------------------------------
+# Token-bounded name heuristics (plain substring tests misfire: 'xl' in 'xlabs', 'wan' in 'swan', '_f1' in '_f16')
+# ---------------------------------------------------------------------------
+_XL_RGX = re.compile(r"xl(?![a-z])")
+_OTHER_ARCH_NAME_RGX = re.compile(r"flux1|flux[-_ ]?2|klein|hunyuan|krea[-_]?2|(?<![a-z])(?:wan|ltx)(?![a-z])")
+_FLUX2_NAME_RGX = re.compile(r"flux[-_ ]?2|klein")
+_KREA2_NAME_RGX = re.compile(r"krea[-_]?2")
+_PROFILE_TOKEN_RGX = re.compile(r"(?<![a-z0-9])(raw|base)(?![a-z0-9])")
+
+
+def _has_f_tag(fn_lower: str, n: int) -> bool:
+    """True for a '_f1' / '_f2' family tag, but not for '_f16', '_f2v', ..."""
+    return re.search(rf"_f{n}(?![a-z0-9])", fn_lower) is not None
+
+
+_DOUBLE_IDX_RGX = re.compile(r"double_blocks[._](\d+)")
+_SINGLE_IDX_RGX = re.compile(r"single_blocks[._](\d+)")
+_KREA2_LORA_KEY_RGX = re.compile(
+    r"txtfusion|text_fusion"                                            # text-fusion tower (all Krea 2 formats)
+    r"|(?<![a-z])blocks[._]\d+[._]attn[._](?:gate|wq|wk|wv|wo|to_gate)"   # kohya / ComfyUI / diffusers naming
+)
+
+
+def _flux_lora_signature(header: Dict[str, Any]) -> Optional[str]:
+    """
+    Tells FLUX.1 from FLUX.2 LoRAs by structure (ground truth from real checkpoints):
+      FLUX.1     hidden 3072, double blocks 0..18, single 0..37
+      Klein-4B   hidden 3072, double 0..4,  single 0..19   (shared 'stream_modulation' tensors)
+      Klein-9B   hidden 4096, double 0..7,  single 0..23
+      FLUX.2 dev hidden 6144, double 0..7,  single 0..47
+    Returns 'flux1', 'flux2' or None when the header carries no usable evidence.
+    """
+    keys = [k for k in header.keys() if k != "__metadata__"]
+    if not any("double_blocks" in k or "single_blocks" in k for k in keys):
+        return None
+    if any("stream_modulation" in k for k in keys):
+        return "flux2"
+
+    hidden = None
+    for k in keys:
+        low = k.lower()
+        if "double_blocks" in low and ("lora_down" in low or "lora_a" in low) and ("qkv" in low or "img_mlp" in low):
+            info = header.get(k)
+            if isinstance(info, dict) and isinstance(info.get("shape"), list) and len(info["shape"]) >= 2:
+                hidden = int(info["shape"][1])
+                break
+    if hidden in (4096, 6144):
+        return "flux2"
+
+    d_idx = [int(m.group(1)) for k in keys for m in [_DOUBLE_IDX_RGX.search(k)] if m]
+    s_idx = [int(m.group(1)) for k in keys for m in [_SINGLE_IDX_RGX.search(k)] if m]
+    if d_idx and max(d_idx) >= 8:
+        return "flux1"
+    if hidden == 3072:
+        # same hidden size for FLUX.1 and Klein-4B: only the (smaller) Klein-4B block range tells them apart
+        if d_idx and max(d_idx) <= 4 and (not s_idx or max(s_idx) <= 19):
+            return "flux2"
+        return "flux1"
+    return None
 
 
 def log(msg: str):
@@ -150,7 +211,7 @@ class SdxlImageGenerator(BaseImageGenerator):
         fn_lower = Path(filename).name.lower() if filename else ""
         base_ver = str(meta.get("ss_base_model_version") or meta.get("modelspec.architecture") or "").lower()
 
-        if any(x in base_ver for x in ("sdxl", "pony", "illustrious", "animagine")) or any(x in fn_lower for x in ("xl", "sdxl", "pony", "illustrious", "animagine")):
+        if any(x in base_ver for x in ("sdxl", "pony", "illustrious", "animagine")) or (_XL_RGX.search(fn_lower) is not None or any(x in fn_lower for x in ("sdxl", "pony", "illustrious", "animagine"))):
             return True
 
         if header and isinstance(header, dict):
@@ -377,7 +438,7 @@ class Flux1ImageGenerator(BaseImageGenerator):
     @classmethod
     def matches_model(cls, header: Dict[str, Any], filename: str = "") -> bool:
         fn_lower = Path(filename).name.lower() if filename else ""
-        if any(x in fn_lower for x in ("flux2", "klein", "_f2", "hunyuan", "krea2", "krea-2", "krea_2")):
+        if any(x in fn_lower for x in ("hunyuan", "krea2", "krea-2", "krea_2")) or _FLUX2_NAME_RGX.search(fn_lower) or _has_f_tag(fn_lower, 2):
             return False
 
         meta = header.get("__metadata__", {}) if isinstance(header, dict) else {}
@@ -387,7 +448,7 @@ class Flux1ImageGenerator(BaseImageGenerator):
 
         tensor_keys = [k for k in header.keys() if k != "__metadata__"] if isinstance(header, dict) else []
         if not tensor_keys:
-            return any(x in fn_lower for x in ("flux1", "flux", "_f1"))
+            return "flux" in fn_lower or _has_f_tag(fn_lower, 1)
 
         has_flux_blocks = any("double_blocks." in k or "single_blocks." in k for k in tensor_keys)
         if not has_flux_blocks:
@@ -412,7 +473,7 @@ class Flux1ImageGenerator(BaseImageGenerator):
                 if int(t_info["shape"][1]) == 64:
                     return True
 
-        if "_f1" in fn_lower or "flux1" in fn_lower:
+        if _has_f_tag(fn_lower, 1) or "flux1" in fn_lower:
             return True
 
         return not Flux2ImageGenerator.matches_model(header, filename)
@@ -426,14 +487,24 @@ class Flux1ImageGenerator(BaseImageGenerator):
     ) -> bool:
         meta = meta or {}
         fn_lower = Path(filename).name.lower() if filename else ""
-        if any(x in fn_lower for x in ("flux2", "klein", "_f2", "hunyuan", "krea2", "krea-2", "krea_2")):
+        if any(x in fn_lower for x in ("hunyuan", "krea2", "krea-2", "krea_2")) or _FLUX2_NAME_RGX.search(fn_lower) or _has_f_tag(fn_lower, 2):
             return False
 
         base_ver = str(meta.get("ss_base_model_version") or meta.get("modelspec.architecture") or "").lower()
         if any(x in base_ver for x in ("flux2", "klein", "hunyuan", "krea2", "krea-2", "krea_2")):
             return False
 
-        if "flux1" in base_ver or "flux" in base_ver or "flux1" in fn_lower or "flux" in fn_lower or "_f1" in fn_lower:
+        # Structure first: a FLUX.2 / Krea 2 LoRA must never be offered for FLUX.1 (RULES section 2), whatever its name says
+        if header and isinstance(header, dict):
+            if Krea2ImageGenerator._header_looks_like_krea2_lora(header):
+                return False
+            sig = _flux_lora_signature(header)
+            if sig == "flux2":
+                return False
+            if sig == "flux1":
+                return True
+
+        if "flux1" in base_ver or "flux" in base_ver or "flux1" in fn_lower or "flux" in fn_lower or _has_f_tag(fn_lower, 1):
             return True
 
         if header and isinstance(header, dict):
@@ -717,7 +788,7 @@ class Flux2ImageGenerator(BaseImageGenerator):
 
         tensor_keys = [k for k in header.keys() if k != "__metadata__"] if isinstance(header, dict) else []
         if not tensor_keys:
-            return any(x in fn_lower for x in ("flux2", "klein", "_f2"))
+            return _FLUX2_NAME_RGX.search(fn_lower) is not None or _has_f_tag(fn_lower, 2)
 
         has_flux_blocks = any("double_blocks." in k or "single_blocks." in k for k in tensor_keys)
         if not has_flux_blocks:
@@ -745,7 +816,7 @@ class Flux2ImageGenerator(BaseImageGenerator):
                 if patch_dim == 64:
                     return False
 
-        if "_f2" in fn_lower:
+        if _has_f_tag(fn_lower, 2):
             return True
 
         return False
@@ -761,19 +832,19 @@ class Flux2ImageGenerator(BaseImageGenerator):
         fn_lower = Path(filename).name.lower() if filename else ""
         base_ver = str(meta.get("ss_base_model_version") or meta.get("modelspec.architecture") or "").lower()
 
-        if "flux2" in base_ver or "klein" in base_ver or "flux2" in fn_lower or "klein" in fn_lower or "_f2" in fn_lower:
+        if "flux2" in base_ver or "klein" in base_ver:
             return True
 
         if header and isinstance(header, dict):
-            tensor_keys = [k for k in header.keys() if k != "__metadata__"]
-            if any("double_blocks" in k or "single_blocks" in k for k in tensor_keys):
-                for k in tensor_keys:
-                    if "lora_down.weight" in k and ("double_blocks" in k or "single_blocks" in k):
-                        t_info = header.get(k)
-                        if isinstance(t_info, dict) and isinstance(t_info.get("shape"), list) and len(t_info["shape"]) >= 2:
-                            if int(t_info["shape"][1]) == 3072 and ("klein" in fn_lower or "_f2" in fn_lower):
-                                return True
-        return False
+            if Krea2ImageGenerator._header_looks_like_krea2_lora(header):
+                return False
+            sig = _flux_lora_signature(header)
+            if sig == "flux2":
+                return True
+            if sig == "flux1":
+                return False
+
+        return _FLUX2_NAME_RGX.search(fn_lower) is not None or _has_f_tag(fn_lower, 2)
 
     def generate(self, request: ImageRequest) -> GenerationResult:
         unet_name = str(request.model or self.settings.get("model") or self.settings.get("checkpoint") or "").strip()
@@ -989,7 +1060,7 @@ class SdxlComfyImageGenerator(BaseImageGenerator):
     @classmethod
     def matches_model(cls, header: Dict[str, Any], filename: str = "") -> bool:
         fn_lower = Path(filename).name.lower() if filename else ""
-        if any(x in fn_lower for x in ("flux1", "flux2", "klein", "wan", "hunyuan", "ltx", "krea2", "krea-2", "krea_2")):
+        if _OTHER_ARCH_NAME_RGX.search(fn_lower):
             return False
 
         meta = header.get("__metadata__", {}) if isinstance(header, dict) else {}
@@ -1017,14 +1088,14 @@ class SdxlComfyImageGenerator(BaseImageGenerator):
     ) -> bool:
         meta = meta or {}
         fn_lower = Path(filename).name.lower() if filename else ""
-        if any(x in fn_lower for x in ("flux1", "flux2", "klein", "wan", "hunyuan", "ltx", "krea2", "krea-2", "krea_2")):
+        if _OTHER_ARCH_NAME_RGX.search(fn_lower):
             return False
 
         base_ver = str(meta.get("ss_base_model_version") or meta.get("modelspec.architecture") or "").lower()
         if any(x in base_ver for x in ("flux1", "flux2", "wan", "hunyuan", "ltx", "krea2", "krea-2", "krea_2")):
             return False
 
-        if any(x in base_ver for x in ("sdxl", "pony", "illustrious", "animagine")) or any(x in fn_lower for x in ("xl", "sdxl", "pony", "illustrious", "animagine")):
+        if any(x in base_ver for x in ("sdxl", "pony", "illustrious", "animagine")) or (_XL_RGX.search(fn_lower) is not None or any(x in fn_lower for x in ("sdxl", "pony", "illustrious", "animagine"))):
             return True
 
         if header and isinstance(header, dict):
@@ -1276,7 +1347,7 @@ class Krea2ImageGenerator(BaseImageGenerator):
         fn_lower = Path(model_name).name.lower() if model_name else ""
         meta = header.get("__metadata__", {}) if isinstance(header, dict) else {}
         arch_meta = str(meta.get("modelspec.architecture") or meta.get("ss_base_model_version") or "").lower()
-        if "raw" in fn_lower or "base" in fn_lower or "raw" in arch_meta:
+        if _PROFILE_TOKEN_RGX.search(fn_lower) or _PROFILE_TOKEN_RGX.search(arch_meta):
             return "raw"
         return "turbo"
 
@@ -1325,26 +1396,39 @@ class Krea2ImageGenerator(BaseImageGenerator):
     ) -> bool:
         meta = meta or {}
         fn_lower = Path(filename).name.lower() if filename else ""
-        if any(x in fn_lower for x in ("flux", "sdxl", "wan", "hunyuan", "ltx")):
-            return False
-
         base_ver = str(meta.get("ss_base_model_version") or meta.get("modelspec.architecture") or "").lower()
-        if any(x in base_ver for x in ("flux", "sdxl", "wan", "hunyuan", "ltx")):
-            return False
 
-        if any(x in base_ver for x in ("krea2", "krea-2", "krea_2")) or any(x in fn_lower for x in ("krea2", "krea-2", "krea_2")):
+        # Positive evidence first (metadata, then tensor structure, then file name); there is no blacklist step:
+        # 'krea2-fluxstyle' or 'krea2_wang' used to be rejected before the Krea check ran.
+        if _KREA2_NAME_RGX.search(base_ver):
             return True
+        if header and isinstance(header, dict) and cls._header_looks_like_krea2_lora(header):
+            return True
+        return _KREA2_NAME_RGX.search(fn_lower) is not None
 
-        if header and isinstance(header, dict):
-            tensor_keys = [k for k in header.keys() if k != "__metadata__"]
-            if any("text_fusion." in k or "txtfusion." in k for k in tensor_keys):
-                return True
-            if not any("double_blocks." in k for k in tensor_keys) and any("blocks.27." in k for k in tensor_keys):
-                for k in ("transformer.img_in.lora_B.weight", "img_in.lora_B.weight", "first.lora_B.weight"):
-                    t_info = header.get(k)
-                    if isinstance(t_info, dict) and isinstance(t_info.get("shape"), list) and len(t_info["shape"]) >= 2:
-                        if int(t_info["shape"][0]) == 6144:
-                            return True
+    @staticmethod
+    def _header_looks_like_krea2_lora(header: Dict[str, Any]) -> bool:
+        """
+        Krea 2 LoRA key families seen in the wild (all verified on real files):
+          kohya      lora_unet_blocks_N_attn_{gate,wq,wk,wv,wo}, lora_unet_txtfusion_*
+          ComfyUI    diffusion_model.blocks.N.attn.gate.*, diffusion_model.txtfusion.*  (also LoKr)
+          diffusers  transformer.text_fusion.*, transformer.img_in / final_layer
+        """
+        tensor_keys = [k for k in header.keys() if k != "__metadata__"]
+        if not tensor_keys:
+            return False
+        if any("double_blocks" in k or "single_blocks" in k for k in tensor_keys):
+            return False  # FLUX family naming
+        if any(_KREA2_LORA_KEY_RGX.search(k) for k in tensor_keys):
+            return True
+        # Last resort: 28-block stack (index 27) with the 6144-wide patch embedding
+        if any("blocks.27." in k or "blocks_27_" in k for k in tensor_keys):
+            for k in ("transformer.img_in.lora_B.weight", "img_in.lora_B.weight", "first.lora_B.weight",
+                      "diffusion_model.first.lora_B.weight", "lora_unet_first.lora_up.weight"):
+                t_info = header.get(k)
+                if isinstance(t_info, dict) and isinstance(t_info.get("shape"), list) and len(t_info["shape"]) >= 2:
+                    if int(t_info["shape"][0]) == 6144:
+                        return True
         return False
 
     def generate(self, request: ImageRequest) -> GenerationResult:
