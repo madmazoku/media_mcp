@@ -49,7 +49,6 @@ Review fixes (code review of the whole project). Nothing in this release was exe
 
 ### Removed
 - Orphan `schemas/image_spec.json`.
-- `LTXLatentPrefixToVideo` custom node (`ltx_latent_nodes.py`): LTX no longer chains through latents. Restart ComfyUI to drop it from the node list.
 - Dead helpers: `comfy_client.copy_to_comfy_input`, `tools.TOOL_REGISTRY` and `lora_inspector.read_safetensors_metadata`.
 
 ### Tests
