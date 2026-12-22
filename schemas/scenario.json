@@ -327,7 +327,7 @@
           "minimum": 0,
           "maximum": 20,
           "default": 3,
-          "description": "Number of temporal latents for CFG ramp-up after latent prefix"
+          "description": "Number of temporal latents for CFG ramp-up after latent prefix (Wan engines only; ignored by ltx and hunyuan)"
         },
         "min_cfg": {
           "type": "number",
@@ -424,7 +424,7 @@
           "minimum": 0,
           "maximum": 20,
           "default": 3,
-          "description": "Number of temporal latents for CFG ramp-up after latent prefix"
+          "description": "Number of temporal latents for CFG ramp-up after latent prefix (Wan engines only; ignored by ltx and hunyuan)"
         },
         "min_cfg": {
           "type": "number",

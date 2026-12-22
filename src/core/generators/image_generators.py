@@ -911,7 +911,8 @@ class Flux2ImageGenerator(BaseImageGenerator):
             "1001": {"class_type": "UNETLoader", "inputs": {"unet_name": unet_name, "weight_dtype": "default"}},
             "1002": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip_name, "type": "flux2"}},
             "1004": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["1002", 0], "text": full_prompt}},
-            "1007": {"class_type": "EmptySD3LatentImage", "inputs": {"batch_size": 1, "height": height, "width": width}},
+            # FLUX.2 latents are 128-channel at 1/16 resolution: use the native node (as the official templates do), not the SD3 one
+            "1007": {"class_type": "EmptyFlux2LatentImage", "inputs": {"batch_size": 1, "height": height, "width": width}},
             "1022": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
             "1023": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": request.sampler or "euler"}},
             "1024": {"class_type": "Flux2Scheduler", "inputs": {"steps": steps, "width": width, "height": height}},

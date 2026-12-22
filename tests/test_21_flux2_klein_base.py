@@ -55,6 +55,11 @@ class KleinBaseTests(unittest.TestCase):
         self.assertEqual(wf["1006"]["inputs"]["cfg"], 4.0)
         self.assertEqual(wf["1024"]["inputs"]["steps"], 30)
 
+    def test_uses_native_flux2_latent_node(self):
+        for model in ("flux-2-klein-base-9b.safetensors", "flux-2-klein-9b.safetensors"):
+            wf, _ = _graph(model)
+            self.assertEqual(wf["1007"]["class_type"], "EmptyFlux2LatentImage", model)
+
     def test_distilled_workflow_unchanged(self):
         wf, _ = _graph("flux-2-klein-9b.safetensors")
         self.assertEqual(wf["1006"]["class_type"], "BasicGuider")

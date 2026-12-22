@@ -143,6 +143,8 @@ class TestVideoPipeline(unittest.TestCase):
                 self.assertIn("ltx_latent_prefix", wf)
                 self.assertEqual(wf["ltx_latent_prefix"]["class_type"], "LTXLatentPrefixToVideo")
                 self.assertEqual(wf["ltx_latent_prefix"]["inputs"]["strength"], 1.0)
+                # ramp_latents is a Wan CFG ramp; for LTX it used to pin frames after the prefix toward the empty canvas
+                self.assertNotIn("ramp_latents", wf["ltx_latent_prefix"]["inputs"])
                 self.assertIn("ltx_adain_latent", wf)
                 self.assertEqual(wf["ltx_adain_latent"]["class_type"], "LTXVAdainLatent")
                 self.assertNotIn("prefix_latent_restore", wf)

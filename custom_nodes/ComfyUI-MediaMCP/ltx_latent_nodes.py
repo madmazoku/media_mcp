@@ -37,7 +37,6 @@ class LTXLatentPrefixToVideo:
             },
             "optional": {
                 "strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}),
-                "ramp_latents": ("INT", {"default": 0, "min": 0, "max": 8, "step": 1}),
             }
         }
 
@@ -46,7 +45,7 @@ class LTXLatentPrefixToVideo:
     FUNCTION = "execute"
     CATEGORY = "model/conditioning/ltxv"
 
-    def execute(self, latent, prefix_latent, strength=1.0, ramp_latents=0):
+    def execute(self, latent, prefix_latent, strength=1.0):
         samples = latent["samples"].clone()
         src_samples = prefix_latent["samples"]
 
@@ -85,14 +84,8 @@ class LTXLatentPrefixToVideo:
         unmasked_val = max(0.0, 1.0 - float(strength))
         noise_mask[:, :, :k] = unmasked_val
 
-        # Optional soft ramp over boundary frames to smooth gradient transition
-        if ramp_latents > 0 and k < samples.shape[2]:
-            ramp_end = min(k + ramp_latents, samples.shape[2])
-            ramp_count = ramp_end - k
-            # Strictly interior ramp values: the first frame after the prefix must not stay pinned
-            # to the (empty) canvas (mask 0.0) and the last ramp frame must stay below full noise (1.0).
-            ramp_vals = torch.linspace(unmasked_val, 1.0, ramp_count + 2, device=device, dtype=torch.float32)[1:-1]
-            noise_mask[:, :, k:ramp_end] = ramp_vals.view(1, 1, ramp_count, 1, 1)
+        # No mask ramp after the prefix: frames k.. hold an EMPTY canvas, so any mask value below 1.0 there
+        # drags them toward flat gray instead of smoothing the seam. (ramp_latents is a CFG ramp, Wan only.)
 
         out = dict(latent)
         out["samples"] = samples

@@ -25,6 +25,8 @@ Review fixes (code review of the whole project). Nothing in this release was exe
 - FLUX.1 / FLUX.2 / Klein / Krea 2 LoRA classification by tensor structure first; name heuristics are token-bounded (`xlabs`, `swan`, `_f16`, `database`).
 - `scenario.json` no longer forbids `loras` for `flux2`; example `mcp_image_generate_img2img.json` has the required `model`.
 - `tests/test_mcp_and_cli.py` was missing `import requests`.
+- LTX overlap seam: `LTXLatentPrefixToVideo` no longer ramps the noise mask after the prefix (it dragged the first new latents toward the empty, gray canvas); `ramp_latents` is a Wan-only CFG ramp. Requires copying/reloading the custom node into ComfyUI.
+- FLUX.2 txt2img uses `EmptyFlux2LatentImage` (128-channel, 1/16 grid) instead of the SD3 latent node, as the official templates do.
 
 - Video timing validator uses the runtime's latent quantization (`core_latent_count` / `tail_latent_count` / `block_frame_budget`), counts the real chain prefix and allows exactly `max_frames`.
 - Hunyuan no longer silently ignores `overlap`: it cannot chain through latents (`supports_latent_prefix = False`), so blocks chain through the tail image; the repeated first frame is sliced off before RIFE/scale.

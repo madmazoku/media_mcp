@@ -1153,8 +1153,7 @@ class LtxVideoGenerator(BaseVideoGenerator):
                 "inputs": {
                     "latent": ["empty_latent", 0],
                     "prefix_latent": ["load_prefix_latent", 0],
-                    "strength": 1.0,
-                    "ramp_latents": int(request.ramp_latents if request.ramp_latents is not None else self.settings.get("ramp_latents", 0))
+                    "strength": 1.0
                 },
                 "class_type": "LTXLatentPrefixToVideo"
             }
