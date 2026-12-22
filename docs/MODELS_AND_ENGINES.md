@@ -18,7 +18,7 @@
 | **`wan-fast`** | ComfyUI | 14B Spatiotemporal Dual-Expert DiT + LightX2V 4-Step LoRA | 4 шага (2+2)<br>euler | `cfg = 1.0` | **Продакшн-движок видео по умолчанию.** Ультра-быстрый рендеринг с двухфазным переключением экспертов (`high_noise` $\to$ `low_noise`). |
 | **`wan-full`** | ComfyUI | 14B Spatiotemporal Dual-Expert DiT (Full Steps) | 20–30 шагов (10+10)<br>euler | `cfg = 3.5`<br>+ Temporal Ramp | Референсный кинематографический видеорендеринг максимальной детализации без ускоряющих дистилляционных LoRA. |
 | **`ltx`** | ComfyUI | LTX-Video DiT | 25 шагов (проход 1) + 3 сигмы (проход 2)<br>euler_ancestral / gradient_estimation | `cfg = 1.0` (distilled LoRA 0.7) | Двухпроходный рецепт (половинное разрешение → `LTXVLatentUpsampler` x2), аудио-латент, размер кратен 64. Видеомодель с $8\times$ временным сжатием VAE. Латентная сцепка не поддерживается. |
-| **`hunyuan`** | ComfyUI | HunyuanVideo 1.5 I2V | см. `schemas/scenario.json` | — | Видео с пост-обработкой RIFE и масштабированием. Не поддерживает латентную сцепку: `overlap` игнорируется (с предупреждением), блоки сцепляются через хвостовое изображение. |
+| **`hunyuan`** | ComfyUI | HunyuanVideo 1.5 I2V | см. `schemas/scenario.json` | — | Видео с пост-обработкой RIFE и масштабированием. Латентная сцепка (`overlap > 0`) пока не поддерживается: `overlap` игнорируется (с предупреждением), блоки сцепляются через хвостовое изображение. |
 
 ---
 
