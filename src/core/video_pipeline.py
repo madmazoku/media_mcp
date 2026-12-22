@@ -65,10 +65,16 @@ def get_pipeline_status() -> Dict[str, Any]:
 _INTERRUPT_REQUESTED = False
 
 
-def request_interrupt():
+def request_interrupt(notify_backend: bool = True):
+    """
+    Flags the active pipeline for cooperative cancellation. When `notify_backend` is True it also posts the
+    ComfyUI interrupt; callers that already sent it (media_interrupt, job cancellation) pass False so
+    /interrupt is dispatched exactly once.
+    """
     global _INTERRUPT_REQUESTED
     _INTERRUPT_REQUESTED = True
-    comfy_client.interrupt()
+    if notify_backend:
+        comfy_client.interrupt()
 
 
 def is_interrupted() -> bool:

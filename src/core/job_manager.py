@@ -99,6 +99,9 @@ class JobManager:
         total_blocks: int = 0
     ) -> JobRecord:
         with self._lock:
+            existing = self._jobs.get(run_prefix)
+            if existing and existing.status in ("queued", "running"):
+                raise RuntimeError(f"Job '{run_prefix}' is already {existing.status}; refusing to overwrite its record.")
             # Enforce capacity by evicting terminal jobs by priority: cancelled -> failed -> completed
             if len(self._jobs) >= self._maxlen:
                 candidate_key = None
@@ -286,7 +289,22 @@ class JobManager:
                 return "cancelled", f"Queued job '{run_prefix}' was cancelled."
 
             elif job.status == "running":
-                need_interrupt = True
+                # Mark cancelled under the same lock hold, BEFORE dispatching the (global) backend interrupt:
+                # the worker then sees the cancelled state and the interrupt is only sent for a job that is
+                # verifiably still the active one.
+                now = time.time()
+                job.status = "cancelled"
+                job.completed_at = now
+                if job.started_at:
+                    job.elapsed_seconds = round(now - job.started_at, 2)
+                job.error = "Job execution cancelled by user request."
+                job.progress["phase"] = "cancelled"
+                job.progress["message"] = "Job execution cancelled"
+                need_interrupt = self._active_run_prefix == run_prefix
+                if self._active_run_prefix == run_prefix:
+                    self._active_run_prefix = None
+                job.done_event.set()
+                log(f"Cancelled active GPU job '{run_prefix}'")
 
             else:
                 # Terminal state (completed, failed, cancelled): purge from registry
@@ -296,30 +314,15 @@ class JobManager:
                 return "removed", f"Finished job '{run_prefix}' (status: {status_was}) was removed from registry."
 
         if need_interrupt:
-            # Dispatch interrupt to backend outside the lock
+            # Dispatch interrupts to the backends outside the lock (ComfyUI once; A1111 serves the SDXL anchors).
             try:
-                from . import comfy_client, video_pipeline
+                from . import comfy_client, video_pipeline, a1111_client
                 comfy_client.interrupt()
-                video_pipeline.request_interrupt()
+                video_pipeline.request_interrupt(notify_backend=False)
+                a1111_client.interrupt()
             except Exception as ex:
                 log(f"Warning: Failed to dispatch interrupt to backend: {ex}")
-
-            with self._lock:
-                job = self._jobs.get(run_prefix)
-                if job and job.status not in ("completed", "failed"):
-                    job.status = "cancelled"
-                    now = time.time()
-                    job.completed_at = now
-                    if job.started_at:
-                        job.elapsed_seconds = round(now - job.started_at, 2)
-                    job.error = "Job execution cancelled by user request."
-                    job.progress["phase"] = "cancelled"
-                    job.progress["message"] = "Job execution cancelled"
-                    if self._active_run_prefix == run_prefix:
-                        self._active_run_prefix = None
-                    job.done_event.set()
-                    log(f"Cancelled active GPU job '{run_prefix}'")
-            return "cancelled", f"Active GPU job '{run_prefix}' was interrupted and marked cancelled."
+        return "cancelled", f"Active GPU job '{run_prefix}' was interrupted and marked cancelled."
 
     def cancel_active_job(self, reason: str = "Job execution cancelled by cluster interrupt request.") -> Optional[str]:
         with self._lock:

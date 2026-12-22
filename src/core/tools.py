@@ -156,6 +156,8 @@ _VIDEO_WORKER_LOCK = threading.Lock()
 def execute_image_generate(args: Dict[str, Any], progress_cb: Optional[Callable] = None) -> Dict[str, Any]:
     with _GPU_LOCK:
         from . import image_engine
+        # A stale interrupt (e.g. media_interrupt received while the server was idle) must not abort this new job.
+        comfy_client.reset_interrupt()
         if progress_cb:
             image_engine.set_global_progress_callback(progress_cb)
 
@@ -198,7 +200,10 @@ def _execute_video_job_pipeline(job: JobRecord, prep: Dict[str, Any]):
     """Executes scenario video pipeline and registers completion or failure."""
     from . import video_pipeline
 
-    JOB_MANAGER.mark_started(job.run_prefix)
+    if not JOB_MANAGER.mark_started(job.run_prefix):
+        # Cancelled between the pre-flight snapshot and now: never run a cancelled job on the GPU.
+        log(f"Job '{job.run_prefix}' is no longer queued (cancelled); skipping GPU execution.")
+        return
     try:
         def worker_progress_cb(msg: str, progress: Optional[float] = None, total: Optional[float] = None):
             pct = int((progress / total) * 100) if progress is not None and total else None
@@ -294,6 +299,14 @@ def _video_worker_loop():
             break
         try:
             _run_video_job_worker(job, prep)
+        except BaseException as ex:  # a dying worker must never leave the job 'queued' forever
+            log(f"Video worker crashed on job '{job.run_prefix}': {ex!r}")
+            try:
+                JOB_MANAGER.fail_job(job.run_prefix, f"Worker crashed: {ex}")
+            except Exception:
+                pass
+            if not isinstance(ex, Exception):
+                raise
         finally:
             _VIDEO_JOB_QUEUE.task_done()
 
@@ -483,7 +496,7 @@ def execute_media_interrupt(args: Dict[str, Any]) -> Dict[str, Any]:
     from . import video_pipeline
     comfy_client.interrupt()
     a1111_client.interrupt()
-    video_pipeline.request_interrupt()
+    video_pipeline.request_interrupt(notify_backend=False)
     cancelled_job = JOB_MANAGER.cancel_active_job()
     if cancelled_job:
         msg = f"Interrupt signals dispatched; active job '{cancelled_job}' cancelled."
