@@ -325,6 +325,36 @@ def normalize_scenario_structure(raw_data: Any, request_overrides: Optional[Dict
 
 
 
+def core_latent_count(duration: float, fps: int, stride: int) -> int:
+    """Number of temporal latents covering a block's clip duration (shared by the validator and the runtime)."""
+    return max(1, round(float(duration) * fps / stride))
+
+
+def tail_latent_count(overlap: float, fps: int, stride: int) -> int:
+    """Number of trailing latents saved for chaining into the next block (0 when there is no overlap)."""
+    if not overlap or overlap <= 0:
+        return 0
+    overlap_pixels = max(1, int(round(overlap * fps)))
+    return max(2, math.ceil((overlap_pixels - 1) / stride) + 1)
+
+
+def block_frame_budget(duration: float, prev_overlap: float, fps: int, stride: int, is_first: bool) -> Dict[str, int]:
+    """
+    Exact frame arithmetic of a diffusion block, identical to what the runtime submits:
+      first block          core = stride*k + 1, no prefix
+      latent chaining      prefix = (k_prev_tail - 1)*stride + 1, core = stride*k
+      1-frame I2V chaining prefix = 1,                           core = stride*k
+    """
+    k_core = core_latent_count(duration, fps, stride)
+    if is_first:
+        prefix, core = 0, stride * k_core + 1
+    elif prev_overlap and prev_overlap > 0:
+        prefix, core = (tail_latent_count(prev_overlap, fps, stride) - 1) * stride + 1, stride * k_core
+    else:
+        prefix, core = 1, stride * k_core
+    return {"k_core": k_core, "prefix_frames": prefix, "core_frames": core, "num_frames": prefix + core}
+
+
 def collect_scenario_timing_errors(
     scenes: List[Dict[str, Any]],
     default_engine: str = "wan-fast",
@@ -333,7 +363,7 @@ def collect_scenario_timing_errors(
     """
     Validates dynamic block merging timing constraints inside each scene (montage):
     1. overlap_duration < clip_duration
-    2. total_frames (prefix_frames + clip_frames) < engine_limit (immutable hardware/architecture frame constant per engine)
+    2. total_frames (prefix_frames + core_frames, computed with the runtime's latent quantization) <= engine max_frames
     Returns a list of human-readable error messages.
     """
     errors: List[str] = []
@@ -349,9 +379,11 @@ def collect_scenario_timing_errors(
                 gen_cls = get_video_generator_class(b_engine)
                 def_fps = gen_cls.default_fps
                 max_frames = gen_cls.max_frames
+                stride = int(gen_cls.temporal_stride)
             except Exception:
                 def_fps = 16
                 max_frames = 97
+                stride = 4
             b_fps = int(blk.get("fps") or sc_fps or default_fps or def_fps)
 
             clip_duration = float(blk.get("duration", 5.0))
@@ -364,18 +396,19 @@ def collect_scenario_timing_errors(
                     f"clip_duration ({clip_duration}s). Condition 'overlap_duration < clip_duration' is required."
                 )
 
-            clip_frames = max(1, int(round(clip_duration * b_fps)))
-            prefix_frames = int(round(prefix_duration * b_fps)) if prefix_duration > 0 else 0
-            total_frames = prefix_frames + clip_frames
+            budget = block_frame_budget(clip_duration, prefix_duration, b_fps, stride, is_first=(b_idx == 0))
+            clip_frames = budget["core_frames"]
+            prefix_frames = budget["prefix_frames"]
+            total_frames = budget["num_frames"]
             limit_sec = (max_frames - 1) / b_fps
 
-            if total_frames >= max_frames:
+            if total_frames > max_frames:
                 errors.append(
                     f"scene #{s_idx + 1} ('{sc_name}'): block #{b_idx + 1} ('{b_name}'): failed video: Generation window exceeded: "
-                    f"prefix_duration ({prefix_duration}s / {prefix_frames} frames) + clip_duration ({clip_duration}s / {clip_frames} frames) = "
-                    f"{prefix_duration + clip_duration:.2f}s ({total_frames} frames) >= "
+                    f"prefix ({prefix_frames} frames) + clip_duration ({clip_duration}s / {clip_frames} frames) = "
+                    f"{total_frames} frames > "
                     f"engine limit ({limit_sec:.1f}s for engine '{b_engine}') [{max_frames} frames at {b_fps}fps]. "
-                    f"Condition 'prefix_duration + clip_duration < engine limit' is required."
+                    f"Condition 'prefix_frames + core_frames <= max_frames' is required."
                 )
     return errors
 
@@ -768,8 +801,7 @@ def execute_scenario_pipeline(
                         blk_weight_dtype = blk.get("weight_dtype") or effective_vid.get("weight_dtype")
 
                         if not is_last and overlap > 0:
-                            overlap_pixels = max(1, int(round(overlap * fps)))
-                            k_tail_lat = max(2, math.ceil((overlap_pixels - 1) / stride) + 1)
+                            k_tail_lat = tail_latent_count(overlap, fps, stride)
                             save_tail = True
                             tail_frames = k_tail_lat
                         else:
@@ -781,7 +813,7 @@ def execute_scenario_pipeline(
                             start_img = anchor_img_path
                             pref_latent = None
                             pref_pixel_frames = 0
-                            k_core = max(1, round(dur * fps / stride))
+                            k_core = core_latent_count(dur, fps, stride)
                             core_frames = stride * k_core + 1
                             num_frames = core_frames
                         elif next_tail_latent and Path(next_tail_latent).is_file():
@@ -792,13 +824,13 @@ def execute_scenario_pipeline(
                                 k_pref_lat = max(2, next_tail_latent_count)
                             log(f"Verified prefix latent temporal frames from header: latents={k_pref_lat}")
                             pref_pixel_frames = (k_pref_lat - 1) * stride + 1
-                            k_core = max(1, round(dur * fps / stride))
+                            k_core = core_latent_count(dur, fps, stride)
                             core_frames = stride * k_core
                             num_frames = pref_pixel_frames + core_frames
                         elif next_tail_image and Path(next_tail_image).is_file():
                             start_img = next_tail_image
                             pref_latent = None
-                            k_core = max(1, round(dur * fps / stride))
+                            k_core = core_latent_count(dur, fps, stride)
                             pref_pixel_frames = 1
                             core_frames = stride * k_core
                             num_frames = stride * k_core + 1
@@ -807,7 +839,7 @@ def execute_scenario_pipeline(
                             start_img = anchor_img_path
                             pref_latent = None
                             pref_pixel_frames = 0
-                            k_core = max(1, round(dur * fps / stride))
+                            k_core = core_latent_count(dur, fps, stride)
                             core_frames = stride * k_core + 1
                             num_frames = core_frames
 
