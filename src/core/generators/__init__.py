@@ -23,6 +23,7 @@ from .image_generators import (
     SdxlComfyImageGenerator,
     Flux1ImageGenerator,
     Flux2ImageGenerator,
+    Krea2ImageGenerator,
     set_image_progress_callback,
 )
 
@@ -61,6 +62,7 @@ __all__ = [
     "SdxlComfyImageGenerator",
     "Flux1ImageGenerator",
     "Flux2ImageGenerator",
+    "Krea2ImageGenerator",
     "set_image_progress_callback",
     "BaseVideoGenerator",
     "BaseWanVideoGenerator",

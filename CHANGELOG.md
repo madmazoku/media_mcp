@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Each release version `0.<N>.0` directly corresponds to task **AI-<N>**.
 
+## [0.19.0] - 2026-12-22 (AI-19)
+
+### Added
+- **Krea 2 Image Generator (`krea2`)**:
+  - Implemented `Krea2ImageGenerator(BaseImageGenerator)` communicating with ComfyUI (`spatial_stride=16`, `default_cfg=1.0`, `default_guidance=None`, `default_steps=8`, `default_sampler="euler"`, `default_scheduler="simple"`, `allow_unclassified_loras=False`).
+  - Added profile resolution for **Turbo** (`8` steps, `cfg=1.0`) and **Raw** (`50` steps, `cfg=3.5`) using `CLIPLoader` (`type="krea2"`, `qwen3vl_4b_fp8_scaled.safetensors`), `VAELoader` (`qwen_image_vae.safetensors`), `UNETLoader`, `ModelSamplingFlux` (`base_shift=0.5`, `max_shift=1.15`), and `KSampler`.
+  - Supports `txt2img`, `img2img`, and `inpaint`/`outpaint` workflows, dynamic `LoraLoaderModelOnly` chaining, and `ConditioningZeroOut` (when `cfg <= 1.0` without negative prompt) vs `CLIPTextEncode`.
+  - Added safetensors model and LoRA classification in `Krea2ImageGenerator.matches_model()` / `matches_lora()` with strict isolation from `flux1-krea-dev`, `flux2`, and `sdxl-comfy`.
+  - Registered `krea2` in `IMAGE_GENERATOR_REGISTRY`, `get_model_strategies()` (prioritized before `Flux2ImageGenerator`), `discovery.IMAGE_ENGINES`, and `discovery.get_models_tree()`.
+  - Updated JSON Schemas (`schemas/image_spec.json`, `schemas/scenario.json`, `schemas/requests/image_generate.json`, `schemas/requests/media_get_models.json`, `schemas/requests/media_get_samplers.json`, `schemas/requests/media_get_loras.json`, `schemas/responses/image_generate.json`, `schemas/responses/media_get_models.json`) to add `krea2` and forbid `guidance` when `engine == "krea2"`. Also added missing `sdxl-comfy` and `hunyuan` enum values to `media_get_loras.json` and `media_get_samplers.json`.
+  - Added unit test suite `tests/test_10_krea2_engine.py` covering factory registration, Turbo/Raw profile resolution, safetensors classification isolation, workflow graph construction, LoRA chaining, inpainting, and schema validation.
+
+### Fixed
+- Removed duplicate `allow_unclassified_loras` class attribute declarations in `Flux1ImageGenerator`.
+
 ## [0.18.0] - 2026-11-02 (AI-18)
 
 ### Added
