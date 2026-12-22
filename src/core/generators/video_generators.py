@@ -43,6 +43,11 @@ class BaseVideoGenerator(BaseGenerator):
     default_steps: int = 30
 
     @classmethod
+    def chains_through_latents(cls, settings: Optional[Dict[str, Any]] = None) -> bool:
+        """True when consecutive blocks can chain through saved tail latents (overlap > 0)."""
+        return bool(cls.supports_latent_prefix)
+
+    @classmethod
     def get_samplers(cls, model: str = "") -> List[str]:
         return [cls.default_sampler]
 
@@ -908,7 +913,10 @@ class LtxVideoGenerator(BaseVideoGenerator):
       upscale LTXVLatentUpsampler x2, start image pinned again (LTXVImgToVideoInplace, strength 0.9);
       pass 2  refinement with explicit sigmas (gradient_estimation), then VAEDecode.
     The start image is fitted, lifted to a long edge and compressed with LTXVPreprocess before pinning.
-    Blocks chain through the 1-frame tail image: latent-prefix chaining is not supported.
+    `passes: 1` runs the same recipe as a single full-resolution pass (no upscaler, no refinement); only this mode
+    chains blocks through saved tail latents (overlap > 0): the previous block's tail latent is pinned in the canvas
+    (LTXLatentPrefixToVideo) and the colours are aligned afterwards (LTXVAdainLatent). With `passes: 2` blocks chain
+    through the 1-frame tail image, because the saved tail would have the wrong resolution for the half-size first pass.
     All recipe values are profile defaults in resolve_components() and can be overridden through settings.
     """
 
@@ -916,7 +924,7 @@ class LtxVideoGenerator(BaseVideoGenerator):
     family = "ltx"
     temporal_stride = 8
     spatial_stride = 64  # pass 1 runs at half size on the 32-px latent grid, so the final size is a multiple of 64
-    supports_latent_prefix = False
+    supports_latent_prefix = True  # in single-pass mode only: see chains_through_latents()
     default_fps = 24
     max_frames = 385
     native_horizon_frames = 257
@@ -949,12 +957,17 @@ class LtxVideoGenerator(BaseVideoGenerator):
             "end_guide_strength": 0.7,
             "img_compression": 33,
             "start_image_longer_edge": 1538,
+            "passes": 2,
         }
         if settings:
             for k in list(comps):
                 if k in settings and settings[k] is not None:
                     comps[k] = settings[k]
         return comps
+
+    @classmethod
+    def chains_through_latents(cls, settings: Optional[Dict[str, Any]] = None) -> bool:
+        return int(cls.resolve_components("", settings=settings)["passes"]) == 1
 
     @classmethod
     def matches_model(cls, header: Dict[str, Any], filename: str = "") -> bool:
@@ -1013,10 +1026,12 @@ class LtxVideoGenerator(BaseVideoGenerator):
         cfg = float(request.cfg if request.cfg is not None else comps["cfg"])
         num_frames = request.num_frames
 
-        if request.prefix_latent_path:
+        single_pass = int(comps["passes"]) == 1
+        has_prefix_latent = bool(request.prefix_latent_path and Path(str(request.prefix_latent_path)).is_file())
+        if request.prefix_latent_path and not single_pass:
             return GenerationResult(
                 success=False,
-                error="LTX does not support latent-prefix chaining; chain blocks through the tail image (overlap = 0)."
+                error="LTX chains through latents only in single-pass mode (set 'passes': 1); the two-pass recipe chains through the tail image (overlap = 0)."
             )
 
         if request.out_video_name:
@@ -1051,17 +1066,17 @@ class LtxVideoGenerator(BaseVideoGenerator):
         else:
             unet_name = "ltx-2.3-22b-dev-fp8.safetensors"
 
-        if not (request.image_path and Path(str(request.image_path)).is_file()):
+        if not has_prefix_latent and not (request.image_path and Path(str(request.image_path)).is_file()):
             return GenerationResult(success=False, error=f"No valid start image provided for LTX video generator: {request.image_path}")
 
         lora_strength = float(comps["lora_strength"])
         half_w, half_h = width // 2, height // 2  # pass 1 runs at half resolution, the spatial upscaler doubles it
+        canvas_w, canvas_h = (width, height) if single_pass else (half_w, half_h)
         log(
-            f"Configuring LTX two-pass generator: UNet={unet_name}, {width}x{height} (pass 1 at {half_w}x{half_h}), "
-            f"cfg={cfg}, steps={steps}, distilled LoRA strength={lora_strength}"
+            f"Configuring LTX {'single-pass' if single_pass else 'two-pass'} generator: UNet={unet_name}, {width}x{height} "
+            f"(sampling at {canvas_w}x{canvas_h}), cfg={cfg}, steps={steps}, distilled LoRA strength={lora_strength}"
         )
 
-        img_fn = comfy_client.upload_file_to_comfy(str(request.image_path), run_prefix=prefix_str, suffix="anchor")
         wf: Dict[str, Any] = {
             "unet_loader": {
                 "inputs": {"unet_name": unet_name, "weight_dtype": str(request.weight_dtype or self.settings.get("weight_dtype") or "default").strip()},
@@ -1073,7 +1088,6 @@ class LtxVideoGenerator(BaseVideoGenerator):
             },
             "vae_loader": {"inputs": {"vae_name": comps["vae"]}, "class_type": "VAELoader"},
             "audio_vae_loader": {"inputs": {"vae_name": comps["audio_vae"]}, "class_type": "VAELoader"},
-            "upscaler_loader": {"inputs": {"model_name": comps["upscaler"]}, "class_type": "LatentUpscaleModelLoader"},
             "positive_cond": {"inputs": {"clip": ["clip_loader", 0], "text": request.prompt}, "class_type": "CLIPTextEncode"},
             "negative_cond": {
                 "inputs": {
@@ -1086,46 +1100,68 @@ class LtxVideoGenerator(BaseVideoGenerator):
                 "inputs": {"positive": ["positive_cond", 0], "negative": ["negative_cond", 0], "frame_rate": float(fps)},
                 "class_type": "LTXVConditioning"
             },
-            # Start image: fit to the target frame, lift to a long edge, compress like LTX training data, pin in place
-            "start_image": {"inputs": {"image": img_fn, "upload": "image"}, "class_type": "LoadImage"},
-            "start_fit": {
-                "inputs": {
-                    "resize_type": "scale dimensions",
-                    "resize_type.width": width,
-                    "resize_type.height": height,
-                    "resize_type.crop": "center",
-                    "scale_method": "lanczos",
-                    "input": ["start_image", 0]
-                },
-                "class_type": "ResizeImageMaskNode"
-            },
-            "start_long_edge": {
-                "inputs": {"longer_edge": int(comps["start_image_longer_edge"]), "images": ["start_fit", 0]},
-                "class_type": "ResizeImagesByLongerEdge"
-            },
-            "preprocess_image": {
-                "inputs": {"img_compression": int(comps["img_compression"]), "image": ["start_long_edge", 0]},
-                "class_type": "LTXVPreprocess"
-            },
             "empty_latent": {
-                "inputs": {"width": half_w, "height": half_h, "length": num_frames, "batch_size": 1},
+                "inputs": {"width": canvas_w, "height": canvas_h, "length": num_frames, "batch_size": 1},
                 "class_type": "EmptyLTXVLatentVideo"
             },
             "empty_audio": {
                 "inputs": {"frames_number": num_frames, "frame_rate": int(round(fps)), "batch_size": 1, "audio_vae": ["audio_vae_loader", 0]},
                 "class_type": "LTXVEmptyLatentAudio"
-            },
-            "start_inplace_1": {
-                "inputs": {
-                    "strength": float(comps["guide_strength"]),
-                    "bypass": False,
-                    "vae": ["vae_loader", 0],
-                    "image": ["preprocess_image", 0],
-                    "latent": ["empty_latent", 0]
-                },
-                "class_type": "LTXVImgToVideoInplace"
             }
         }
+
+        if not single_pass:
+            wf["upscaler_loader"] = {"inputs": {"model_name": comps["upscaler"]}, "class_type": "LatentUpscaleModelLoader"}
+
+        if has_prefix_latent:
+            # In-canvas latent prefix: the previous block's tail latent is pinned in the canvas (no VAE re-encode)
+            pref_fn = comfy_client.upload_file_to_comfy(
+                request.prefix_latent_path, custom_filename=Path(request.prefix_latent_path).name,
+                run_prefix=prefix_str, suffix="prefix"
+            )
+            log(f"Configuring IN-CANVAS LATENT PREFIX for LTX (LTXLatentPrefixToVideo + LTXVAdainLatent): {pref_fn}")
+            wf["load_prefix_latent"] = {"inputs": {"latent": pref_fn}, "class_type": "LoadLatent"}
+            wf["ltx_latent_prefix"] = {
+                "inputs": {"latent": ["empty_latent", 0], "prefix_latent": ["load_prefix_latent", 0], "strength": 1.0},
+                "class_type": "LTXLatentPrefixToVideo"
+            }
+            pass1_video = ["ltx_latent_prefix", 0]
+        else:
+            img_fn = comfy_client.upload_file_to_comfy(str(request.image_path), run_prefix=prefix_str, suffix="anchor")
+            wf.update({
+                # Start image: fit to the target frame, lift to a long edge, compress like LTX training data, pin in place
+                "start_image": {"inputs": {"image": img_fn, "upload": "image"}, "class_type": "LoadImage"},
+                "start_fit": {
+                    "inputs": {
+                        "resize_type": "scale dimensions",
+                        "resize_type.width": width,
+                        "resize_type.height": height,
+                        "resize_type.crop": "center",
+                        "scale_method": "lanczos",
+                        "input": ["start_image", 0]
+                    },
+                    "class_type": "ResizeImageMaskNode"
+                },
+                "start_long_edge": {
+                    "inputs": {"longer_edge": int(comps["start_image_longer_edge"]), "images": ["start_fit", 0]},
+                    "class_type": "ResizeImagesByLongerEdge"
+                },
+                "preprocess_image": {
+                    "inputs": {"img_compression": int(comps["img_compression"]), "image": ["start_long_edge", 0]},
+                    "class_type": "LTXVPreprocess"
+                },
+                "start_inplace_1": {
+                    "inputs": {
+                        "strength": float(comps["guide_strength"]),
+                        "bypass": False,
+                        "vae": ["vae_loader", 0],
+                        "image": ["preprocess_image", 0],
+                        "latent": ["empty_latent", 0]
+                    },
+                    "class_type": "LTXVImgToVideoInplace"
+                }
+            })
+            pass1_video = ["start_inplace_1", 0]
 
         # Distilled acceleration LoRA first, then user LoRAs; both passes share the same patched model
         guider_model = ["unet_loader", 0]
@@ -1151,7 +1187,6 @@ class LtxVideoGenerator(BaseVideoGenerator):
 
         active_positive = ["ltxv_cond", 0]
         active_negative = ["ltxv_cond", 1]
-        pass1_video = ["start_inplace_1", 0]
 
         # Optional end keyframe (pass 1 only; guide tokens are cropped before the refinement pass)
         has_end_image = bool(request.end_image_path and Path(str(request.end_image_path)).is_file())
@@ -1210,6 +1245,10 @@ class LtxVideoGenerator(BaseVideoGenerator):
                 "inputs": {"positive": active_positive, "negative": active_negative, "latent": ["separate_pass1", 0]},
                 "class_type": "LTXVCropGuides"
             },
+        })
+
+        # Pass 2 (refinement) nodes; skipped in single-pass mode
+        two_pass_nodes = {
             "latent_upsampler": {
                 "inputs": {"samples": ["crop_guides", 2], "upscale_model": ["upscaler_loader", 0], "vae": ["vae_loader", 0]},
                 "class_type": "LTXVLatentUpsampler"
@@ -1250,7 +1289,20 @@ class LtxVideoGenerator(BaseVideoGenerator):
                 "inputs": {"samples": ["separate_pass2", 0], "vae": ["vae_loader", 0]},
                 "class_type": "VAEDecode"
             }
-        })
+        }
+        if single_pass:
+            # The crop_guides output is the final video latent; align its colours with the pinned prefix, then decode
+            final_latent = ["crop_guides", 2]
+            if has_prefix_latent:
+                wf["ltx_adain_latent"] = {
+                    "inputs": {"latents": final_latent, "reference": ["load_prefix_latent", 0], "factor": 1.0},
+                    "class_type": "LTXVAdainLatent"
+                }
+                final_latent = ["ltx_adain_latent", 0]
+            wf["vae_decode"] = {"inputs": {"samples": final_latent, "vae": ["vae_loader", 0]}, "class_type": "VAEDecode"}
+        else:
+            wf.update(two_pass_nodes)
+            final_latent = ["separate_pass2", 0]
 
         slice_batch_idx = int(request.prefix_frames) if request.prefix_frames > 0 else 0
         if request.core_frames is not None and request.core_frames < num_frames:
@@ -1325,6 +1377,18 @@ class LtxVideoGenerator(BaseVideoGenerator):
             }
         })
 
+        save_tail_latent = bool(single_pass and request.save_tail and request.tail_frames > 0)
+        if save_tail_latent:
+            wf["cut_tail_latent"] = {
+                "inputs": {"samples": final_latent, "dim": "t", "index": -int(request.tail_frames), "amount": int(request.tail_frames)},
+                "class_type": "LatentCut"
+            }
+            wf["save_tail_latent"] = {
+                "inputs": {"samples": ["cut_tail_latent", 0], "filename_prefix": f"{prefix_str}-tail"},
+                "class_type": "SaveLatent"
+            }
+            log(f"Configured native LatentCut (dim=t, amount={request.tail_frames}) + SaveLatent for LTX: prefix={prefix_str}-tail")
+
         if request.save_tail_image:
             wf["slice_tail_image"] = {
                 "inputs": {
@@ -1347,7 +1411,7 @@ class LtxVideoGenerator(BaseVideoGenerator):
             wf=wf,
             prefix_str=prefix_str,
             out_video_name=out_video_name,
-            save_tail_latent=False,
+            save_tail_latent=save_tail_latent,
             save_tail_image=request.save_tail_image,
             progress_callback=request.progress_callback
         )

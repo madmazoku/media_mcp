@@ -322,6 +322,11 @@
           "enum": ["default", "fp8_e4m3fn", "fp8_e5m2"],
           "description": "UNet weight precision mode"
         },
+        "passes": {
+          "type": "integer",
+          "enum": [1, 2],
+          "description": "LTX only: 2 (default) = half-res pass + latent upscale + refine pass (no latent chaining, overlap is ignored); 1 = single full-res pass that supports overlap>0 latent chaining"
+        },
         "ramp_latents": {
           "type": "integer",
           "minimum": 0,
@@ -418,6 +423,11 @@
           "type": "string",
           "enum": ["default", "fp8_e4m3fn", "fp8_e5m2"],
           "description": "UNet weight precision mode"
+        },
+        "passes": {
+          "type": "integer",
+          "enum": [1, 2],
+          "description": "LTX only: 2 (default) = half-res pass + latent upscale + refine pass (no latent chaining, overlap is ignored); 1 = single full-res pass that supports overlap>0 latent chaining"
         },
         "ramp_latents": {
           "type": "integer",

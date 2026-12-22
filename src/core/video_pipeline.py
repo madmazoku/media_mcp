@@ -358,7 +358,8 @@ def block_frame_budget(duration: float, prev_overlap: float, fps: int, stride: i
 def collect_scenario_timing_errors(
     scenes: List[Dict[str, Any]],
     default_engine: str = "wan-fast",
-    default_fps: int = 16
+    default_fps: int = 16,
+    video_settings: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     """
     Validates dynamic block merging timing constraints inside each scene (montage):
@@ -392,7 +393,7 @@ def collect_scenario_timing_errors(
             if prefix_duration > 0 and b_idx > 0:
                 prev_engine = str(blocks[b_idx - 1].get("engine") or sc_engine or default_engine).lower()
                 try:
-                    chain_ok = bool(get_video_generator_class(prev_engine).supports_latent_prefix) and bool(gen_cls.supports_latent_prefix)
+                    chain_ok = bool(get_video_generator_class(prev_engine).chains_through_latents(video_settings)) and bool(gen_cls.chains_through_latents(video_settings))
                 except Exception:
                     chain_ok = True
                 if not chain_ok:
@@ -606,7 +607,7 @@ def prepare_scenario_pipeline(
     height = int(effective_vid.get("height", 480))
     fps = int(effective_vid.get("fps") or get_video_generator_class(v_engine).default_fps)
 
-    timing_errors = collect_scenario_timing_errors(scenes, default_engine=v_engine, default_fps=fps)
+    timing_errors = collect_scenario_timing_errors(scenes, default_engine=v_engine, default_fps=fps, video_settings=effective_vid)
     ar_errors = collect_scenario_aspect_ratio_errors(scenes, video_width=width, video_height=height)
     combined_errors = timing_errors + ar_errors
     if combined_errors:
@@ -786,7 +787,7 @@ def execute_scenario_pipeline(
 
                         generator = create_video_generator(b_engine_raw, settings=b_settings)
                         stride = int(getattr(generator, "temporal_stride", 4))
-                        latent_chain = bool(getattr(generator, "supports_latent_prefix", True))
+                        latent_chain = bool(type(generator).chains_through_latents(b_settings))
                         if overlap > 0 and not latent_chain:
                             log(f"Warning: {generator.name.upper()} cannot chain through latents; overlap={overlap}s ignored, using 1-frame tail-image chaining.")
                             overlap = 0.0

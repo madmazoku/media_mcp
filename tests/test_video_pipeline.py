@@ -134,10 +134,10 @@ class TestVideoPipeline(unittest.TestCase):
              patch("core.discovery.resolve_wan_model_bundle", return_value=("high_model.safetensors", "low_model.safetensors")):
             ltx_gen = create_video_generator("ltx")
             with patch.object(ltx_gen, "_execute_comfy_workflow", side_effect=fake_exec):
-                # LTX has no latent-prefix chaining: the request is refused explicitly
+                # Two-pass LTX has no latent-prefix chaining (needs 'passes': 1): the request is refused explicitly
                 res_prefix = ltx_gen.generate(req_prefix)
                 self.assertFalse(res_prefix.success)
-                self.assertIn("latent-prefix", res_prefix.error)
+                self.assertIn("single-pass", res_prefix.error)
 
                 # Two-pass recipe (proven in audio_to_video): half-res pass, x2 latent upscale, refinement pass
                 dummy_img = self.tmp_path / "dummy_start.png"
@@ -211,6 +211,35 @@ class TestVideoPipeline(unittest.TestCase):
                 self.assertEqual(wf_end["concat_pass1"]["inputs"]["video_latent"], ["ltx_end_guide", 2])
                 self.assertEqual(wf_end["guider_pass1"]["inputs"]["positive"], ["ltx_end_guide", 0])
                 self.assertEqual(wf_end["guider_pass2"]["inputs"]["positive"], ["crop_guides", 0])
+
+                # Single-pass mode (passes=1): full-res canvas, no upscaler / refinement, latent-prefix chaining
+                ltx_single = create_video_generator("ltx", settings={"passes": 1})
+                self.assertTrue(type(ltx_single).chains_through_latents({"passes": 1}))
+                self.assertFalse(type(ltx_single).chains_through_latents({}))
+                with patch.object(ltx_single, "_execute_comfy_workflow", side_effect=fake_exec), \
+                     patch("core.comfy_client.upload_file_to_comfy", return_value="uploaded.png"):
+                    ltx_single.generate(req_img)
+                    wf_one = captured_wfs[-1]
+                    self.assertEqual(wf_one["empty_latent"]["inputs"]["width"], 832)
+                    self.assertEqual(wf_one["empty_latent"]["inputs"]["height"], 448)
+                    for absent in ("latent_upsampler", "sampler_pass2", "guider_pass2", "ltx_latent_prefix", "ltx_adain_latent"):
+                        self.assertNotIn(absent, wf_one)
+                    self.assertEqual(wf_one["vae_decode"]["inputs"]["samples"], ["crop_guides", 2])
+
+                    # Latent prefix + tail latent: prefix pinned in canvas, AdaIN against the prefix, tail latent saved
+                    req_chain = VideoRequest(
+                        prompt="camera pans right", model="ltx-2.3-22b-dev-fp8.safetensors", width=832, height=448, fps=24,
+                        num_frames=121, prefix_frames=17, prefix_latent_path=dummy_prefix.as_posix(),
+                        save_tail=True, tail_frames=3, run_prefix="20261017-120000-abcdef-s001-b004"
+                    )
+                    ltx_single.generate(req_chain)
+                    wf_chain = captured_wfs[-1]
+                    self.assertEqual(wf_chain["ltx_latent_prefix"]["class_type"], "LTXLatentPrefixToVideo")
+                    self.assertEqual(wf_chain["ltx_latent_prefix"]["inputs"]["latent"], ["empty_latent", 0])
+                    self.assertEqual(wf_chain["ltx_adain_latent"]["class_type"], "LTXVAdainLatent")
+                    self.assertEqual(wf_chain["vae_decode"]["inputs"]["samples"], ["ltx_adain_latent", 0])
+                    self.assertEqual(wf_chain["cut_tail_latent"]["class_type"], "LatentCut")
+                    self.assertEqual(wf_chain["save_tail_latent"]["class_type"], "SaveLatent")
 
             # Also verify WanFast with prefix_latent_path wires Stage 1 and Stage 2 LTXVAdainLatent nodes
             wan_gen = create_video_generator("wan-fast")
