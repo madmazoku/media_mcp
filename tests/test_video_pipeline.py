@@ -732,7 +732,8 @@ class TestVideoPipeline(unittest.TestCase):
 
         with patch("core.image_engine.generate_anchor_frame", side_effect=fake_gen_anchor), \
              patch("core.video_pipeline.create_video_generator") as mock_vg_factory, \
-             patch("core.ffmpeg_engine.concat_videos", return_value="final.mp4"):
+             patch("core.ffmpeg_engine.concat_videos", return_value="final.mp4"), \
+             patch("core.ffmpeg_engine.get_duration", return_value=4.0):
             mock_gen_inst = MagicMock()
             mock_gen_inst.name = "wan-fast"
             mock_gen_inst.temporal_stride = 1
