@@ -14,11 +14,11 @@
 | **`sdxl-comfy`** | ComfyUI | SDXL UNet + dual CLIP через ComfyUI | 20–30 шагов<br>euler / dpmpp_2m | `cfg = 5.0–7.0` | SDXL/Pony без Automatic1111: те же LoRA и модели, нативные ноды ComfyUI. |
 | **`krea2`** | ComfyUI | Krea 2 DiT (Qwen3-VL text encoder) | Turbo: 8 шагов<br>Raw: 50 шагов | Turbo `cfg = 1.0`<br>Raw `cfg = 3.5` | Профиль выбирается по токену `raw`/`base` в имени файла, иначе Turbo. |
 | **`flux1`** | ComfyUI | 12B Rectified Flow Matching DiT (3072 dim) | 20–30 шагов<br>euler | `guidance = 3.5`<br>(Distilled) | Фотореализм кожи, сложная многообъектная композиция, точный рендеринг текста. |
-| **`flux2`** | ComfyUI | Flow Matching DiT (FLUX.2 dev 6144 dim / Klein 9B 4096 dim / Klein 4B 3072 dim) | 20–28 шагов<br>euler | `guidance = 3.5` | Высокая скорость, нецензурированные модели семейства FLUX.2 Klein (9B), поддержка специализированных FLUX.2 LoRA. |
+| **`flux2`** | ComfyUI | Flow Matching DiT (FLUX.2 dev 6144 dim / Klein 9B 4096 dim / Klein 4B 3072 dim) | distilled: 4 шага<br>base (токен `base` в имени): 20 шагов, `CFGGuider`<br>euler | distilled `guidance = 3.5`<br>base `cfg = 5.0` | Высокая скорость, нецензурированные модели семейства FLUX.2 Klein, поддержка специализированных FLUX.2 LoRA. |
 | **`wan-fast`** | ComfyUI | 14B Spatiotemporal Dual-Expert DiT + LightX2V 4-Step LoRA | 4 шага (2+2)<br>euler | `cfg = 1.0` | **Продакшн-движок видео по умолчанию.** Ультра-быстрый рендеринг с двухфазным переключением экспертов (`high_noise` $\to$ `low_noise`). |
 | **`wan-full`** | ComfyUI | 14B Spatiotemporal Dual-Expert DiT (Full Steps) | 20–30 шагов (10+10)<br>euler | `cfg = 3.5`<br>+ Temporal Ramp | Референсный кинематографический видеорендеринг максимальной детализации без ускоряющих дистилляционных LoRA. |
 | **`ltx`** | ComfyUI | LTX-Video DiT | 20–30 шагов<br>euler | `cfg = 3.0–3.5` | Видеомодель с $8\times$ временным сжатием VAE (128 латентных каналов) и 5D префиксным чейнингом. |
-| **`hunyuan`** | ComfyUI | HunyuanVideo 1.5 I2V | см. `schemas/scenario.json` | — | Видео с пост-обработкой RIFE и масштабированием. |
+| **`hunyuan`** | ComfyUI | HunyuanVideo 1.5 I2V | см. `schemas/scenario.json` | — | Видео с пост-обработкой RIFE и масштабированием. Не поддерживает латентную сцепку: `overlap` игнорируется (с предупреждением), блоки сцепляются через хвостовое изображение. |
 
 ---
 

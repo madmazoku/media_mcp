@@ -26,17 +26,23 @@ Review fixes (code review of the whole project). Nothing in this release was exe
 - `scenario.json` no longer forbids `loras` for `flux2`; example `mcp_image_generate_img2img.json` has the required `model`.
 - `tests/test_mcp_and_cli.py` was missing `import requests`.
 
+- Video timing validator uses the runtime's latent quantization (`core_latent_count` / `tail_latent_count` / `block_frame_budget`), counts the real chain prefix and allows exactly `max_frames`.
+- Hunyuan no longer silently ignores `overlap`: it cannot chain through latents (`supports_latent_prefix = False`), so blocks chain through the tail image; the repeated first frame is sliced off before RIFE/scale.
+- `video_generate` requests accept partial `image` / `video` overlays on top of `scenario_path` (`image_root_overlay` / `video_root_overlay`); the merged scenario is still validated in full.
+- FLUX.2 Klein **base** checkpoints (`base` token in the file name) use the official template settings: `CFGGuider` (cfg 5, empty negative prompt) and 20 `Flux2Scheduler` steps; distilled workflows are unchanged. Values come from the Comfy-Org templates and have not been run against a live ComfyUI.
+
 ### Changed
+- GPU serialization is cross-process: `GpuLock` (thread lock + advisory file lock `.gpu.lock` in the workflows directory); `media_get_status` reports BUSY when another process holds the GPU.
 - Tool descriptions and docs (README, ARCHITECTURE, MODELS_AND_ENGINES) now cover `sdxl-comfy`, `krea2`, `hunyuan`, FLUX tensor ground truth, SSE security and the LoRA naming contract.
 
 ### Removed
 - Orphan `schemas/image_spec.json`.
 
 ### Tests
-- New: `test_11_ffmpeg_engine`, `test_12_comfy_client`, `test_13_interrupt_and_jobs`, `test_14_sse_server`, `test_15_discovery_names`, `test_16_image_engine_robustness`, `test_17_lora_classification`, `test_18_schema_engine_parity`.
+- New: `test_11_ffmpeg_engine`, `test_12_comfy_client`, `test_13_interrupt_and_jobs`, `test_14_sse_server`, `test_15_discovery_names`, `test_16_image_engine_robustness`, `test_17_lora_classification`, `test_18_schema_engine_parity`, `test_19_video_timing`, `test_20_gpu_lock`, `test_21_flux2_klein_base`.
 
 ### Known gaps (not addressed)
-Klein *base* sampling profile, video timing validator vs runtime frame math, Hunyuan block chaining, partial scenario overlays, cross-process GPU lock, benchmark script hard-coded path.
+`GpuLock` only guards processes sharing the same output directory; Klein 9B base VAE (the official 9B template names `full_encoder_small_decoder.safetensors`) is left at `flux2-vae.safetensors`.
 
 ## [0.19.0] - 2026-12-22 (AI-19)
 

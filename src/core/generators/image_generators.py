@@ -726,10 +726,44 @@ class Flux2ImageGenerator(BaseImageGenerator):
             "steps": 4,
             "guidance": 3.5,
         },
+        # Non-distilled Klein "base" checkpoints (official Comfy-Org templates): real CFG through CFGGuider
+        # (cfg 5, empty negative CLIPTextEncode) and 20 Flux2Scheduler steps instead of FluxGuidance + BasicGuider.
+        "klein_9b_base": {
+            "name": "klein_9b_base",
+            "txt_in_dim": 12288,
+            "img_in_dim": 128,
+            "text_encoder": "qwen_3_8b_fp8mixed.safetensors",
+            "vae": "flux2-vae.safetensors",
+            "clip_type": "flux2",
+            "steps": 20,
+            "guidance": 5.0,
+            "cfg_guider": True,
+        },
+        "klein_4b_base": {
+            "name": "klein_4b_base",
+            "txt_in_dim": 7680,
+            "img_in_dim": 128,
+            "text_encoder": "qwen_3_4b.safetensors",
+            "vae": "flux2-vae.safetensors",
+            "clip_type": "flux2",
+            "steps": 20,
+            "guidance": 5.0,
+            "cfg_guider": True,
+        },
     }
 
     @classmethod
     def resolve_profile_key(cls, model_name: str = "", header: Optional[Dict[str, Any]] = None) -> str:
+        """Size profile from the tensor header (or name), switched to the '*_base' variant by a 'base' name token."""
+        key = cls._size_profile_key(model_name, header)
+        fn_lower = Path(model_name).name.lower() if model_name else ""
+        tokens = {m.group(1) for m in _PROFILE_TOKEN_RGX.finditer(fn_lower)}
+        if key.startswith("klein_") and "base" in tokens:
+            return f"{key}_base"
+        return key
+
+    @classmethod
+    def _size_profile_key(cls, model_name: str = "", header: Optional[Dict[str, Any]] = None) -> str:
         fn_lower = Path(model_name).name.lower() if model_name else ""
         if header and isinstance(header, dict):
             for k in ("txt_in.weight", "model.diffusion_model.txt_in.weight"):
@@ -860,6 +894,7 @@ class Flux2ImageGenerator(BaseImageGenerator):
         clip_type = comps.get("clip_type", "flux2")
         default_steps = comps.get("steps", 4)
         default_guidance = comps.get("guidance", 3.5)
+        use_cfg_guider = bool(comps.get("cfg_guider"))
 
         width = snap_to_16(request.width or self.settings.get("width", 1024))
         height = snap_to_16(request.height or self.settings.get("height", 1024))
@@ -876,7 +911,6 @@ class Flux2ImageGenerator(BaseImageGenerator):
             "1001": {"class_type": "UNETLoader", "inputs": {"unet_name": unet_name, "weight_dtype": "default"}},
             "1002": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip_name, "type": "flux2"}},
             "1004": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["1002", 0], "text": full_prompt}},
-            "1025": {"class_type": "FluxGuidance", "inputs": {"conditioning": ["1004", 0], "guidance": guidance}},
             "1007": {"class_type": "EmptySD3LatentImage", "inputs": {"batch_size": 1, "height": height, "width": width}},
             "1022": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
             "1023": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": request.sampler or "euler"}},
@@ -902,7 +936,15 @@ class Flux2ImageGenerator(BaseImageGenerator):
                     guider_model = [node_key, 0]
                     lora_node_id += 1
 
-        wf["1006"] = {"class_type": "BasicGuider", "inputs": {"model": guider_model, "conditioning": ["1025", 0]}}
+        if use_cfg_guider:
+            wf["1005"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": ["1002", 0], "text": ""}}
+            wf["1006"] = {
+                "class_type": "CFGGuider",
+                "inputs": {"model": guider_model, "positive": ["1004", 0], "negative": ["1005", 0], "cfg": guidance}
+            }
+        else:
+            wf["1025"] = {"class_type": "FluxGuidance", "inputs": {"conditioning": ["1004", 0], "guidance": guidance}}
+            wf["1006"] = {"class_type": "BasicGuider", "inputs": {"model": guider_model, "conditioning": ["1025", 0]}}
 
 
         if request.is_img2img:
