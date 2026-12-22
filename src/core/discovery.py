@@ -17,7 +17,6 @@ from . import a1111_client
 from . import comfy_client
 from .lora_inspector import (
     read_safetensors_header,
-    read_safetensors_metadata,
     extract_triggers_from_metadata,
     detect_lora_architecture,
     detect_model_architecture_from_header,

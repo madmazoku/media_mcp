@@ -557,7 +557,7 @@ CORE_TOOLS: Dict[str, CoreTool] = {
     ),
     "video_generate": CoreTool(
         name="video_generate",
-        description="Generate multi-scene or single-block videos asynchronously using Wan 2.2 Fast (wan-fast), Wan 2.2 Full (wan-full), LTX-Video (ltx) or HunyuanVideo (hunyuan) with 5D Latent-Chaining. Synchronously validates and returns run_prefix immediately.",
+        description="Generate multi-scene or single-block videos asynchronously using Wan 2.2 Fast (wan-fast), Wan 2.2 Full (wan-full), LTX-Video (ltx) or HunyuanVideo (hunyuan) with 5D latent-prefix chaining for Wan and last-frame chaining for LTX/Hunyuan. Synchronously validates and returns run_prefix immediately.",
         handler=execute_video_generate,
     ),
     "media_get_job": CoreTool(
@@ -603,7 +603,6 @@ CORE_TOOLS: Dict[str, CoreTool] = {
 }
 
 CANONICAL_TOOLS = list(CORE_TOOLS.keys())
-TOOL_REGISTRY = {t.name: t.handler for t in CORE_TOOLS.values()}
 
 
 def get_tools_list() -> List[Dict[str, Any]]:

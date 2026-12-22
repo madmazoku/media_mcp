@@ -60,15 +60,6 @@ def read_safetensors_header(filepath: str) -> Dict[str, Any]:
         return {}
 
 
-def read_safetensors_metadata(filepath: str) -> Dict[str, Any]:
-    """
-    Reads the embedded JSON __metadata__ dictionary from a .safetensors file header.
-    """
-    header = read_safetensors_header(filepath)
-    meta = header.get("__metadata__", {})
-    return meta if isinstance(meta, dict) else {}
-
-
 def read_latent_temporal_frames(filepath: str, default: int = 0) -> int:
     """
     Reads the temporal frame count (dim=2 of 5D tensor [B, C, T, H, W]) directly from a
@@ -192,18 +183,6 @@ def detect_model_architecture_from_header(header: Dict[str, Any], filepath: str 
     return detect_checkpoint_architecture(filepath, default="unknown" if has_header else "sdxl")
 
 
-def detect_checkpoint_engine(filepath_or_name: Any) -> str:
-    """
-    Inspects a checkpoint/UNET file on disk (via safetensors header) or by filename
-    and returns its canonical architecture ('sdxl', 'pony', 'flux1', 'flux2', 'wan', 'ltx', 'sd15').
-    """
-    p_str = str(filepath_or_name or "")
-    if p_str and Path(p_str).is_file():
-        header = read_safetensors_header(p_str)
-        if header:
-            return detect_model_architecture_from_header(header, filepath=p_str)
-    return detect_checkpoint_architecture(p_str)
-
 
 def clear_cache() -> None:
     """Drops all cached safetensors headers (call after model files were added/replaced)."""
@@ -238,6 +217,19 @@ def detect_lora_architecture(
             return "sd15"
 
     return "unknown"
+
+
+def detect_checkpoint_engine(filepath_or_name: Any) -> str:
+    """
+    Inspects a checkpoint/UNET file on disk (via safetensors header) or by filename
+    and returns its canonical architecture ('sdxl', 'pony', 'flux1', 'flux2', 'wan', 'ltx', 'sd15').
+    """
+    p_str = str(filepath_or_name or "")
+    if p_str and Path(p_str).is_file():
+        header = read_safetensors_header(p_str)
+        if header:
+            return detect_model_architecture_from_header(header, filepath=p_str)
+    return detect_checkpoint_architecture(p_str)
 
 
 def detect_checkpoint_architecture(model_name: str, default: str = "sdxl") -> str:
