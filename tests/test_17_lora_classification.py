@@ -90,6 +90,37 @@ class Krea2LoraTests(unittest.TestCase):
         self.assertFalse(_matches(K2, None, filename="Disney_Flux.safetensors"))
 
 
+class StructureBeatsNameTests(unittest.TestCase):
+    """Tensor evidence decides; the file name is only a fallback when the header has no verdict."""
+
+    @staticmethod
+    def _sdxl_header():
+        return {
+            "lora_te1_text_model_encoder_layers_0_self_attn_q_proj.lora_down.weight": _t(16, 768),
+            "lora_te2_text_model_encoder_layers_0_self_attn_q_proj.lora_down.weight": _t(16, 1280),
+            "lora_unet_input_blocks_1_1_transformer_blocks_0_attn1_to_q.lora_down.weight": _t(16, 640),
+        }
+
+    def test_sdxl_structure_with_flux_name_stays_sdxl(self):
+        h = self._sdxl_header()
+        self.assertTrue(_matches(SX, h, filename="FluxLook_XL.safetensors"))
+        self.assertTrue(_matches(SXC, h, filename="wan_look_xl.safetensors"))
+        self.assertFalse(_matches(F1, h, filename="FluxLook_XL.safetensors"))
+
+    def test_flux_structure_with_xl_name_is_not_sdxl(self):
+        h = _flux_header(3072, 18, 37)
+        self.assertFalse(_matches(SX, h, filename="style_xl.safetensors"))
+        self.assertFalse(_matches(SXC, h, filename="pony_style.safetensors"))
+        self.assertTrue(_matches(F1, h, filename="style_xl.safetensors"))
+
+    def test_flux1_structure_with_klein_name_is_flux1(self):
+        self.assertTrue(_matches(F1, _flux_header(3072, 18, 37), filename="klein_style.safetensors"))
+
+    def test_name_is_used_only_without_structural_verdict(self):
+        self.assertTrue(_matches(SX, {}, filename="detail_xl_v2.safetensors"))
+        self.assertFalse(_matches(F1, {}, filename="klein_style.safetensors"))
+
+
 class TokenBoundedNameTests(unittest.TestCase):
     def test_xl_substring_false_positives(self):
         self.assertFalse(_matches(SX, None, filename="xlabs_flux_lora.safetensors"))

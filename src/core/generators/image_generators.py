@@ -86,6 +86,27 @@ def _flux_lora_signature(header: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _lora_structure_family(header: Optional[Dict[str, Any]]) -> Optional[str]:
+    """
+    Structure-first LoRA verdict from tensor names/shapes alone: 'sdxl', 'flux1', 'flux2', 'krea2',
+    or None when the header carries no decisive evidence (callers may then fall back to metadata and names).
+    """
+    if not (isinstance(header, dict) and header):
+        return None
+    keys = [k for k in header.keys() if k != "__metadata__"]
+    if not keys:
+        return None
+    if Krea2ImageGenerator._header_looks_like_krea2_lora(header):
+        return "krea2"
+    sig = _flux_lora_signature(header)
+    if sig in ("flux1", "flux2"):
+        return sig
+    sample = " ".join(keys[:120]).lower()
+    if "lora_te1_" in sample or "lora_te2_" in sample or "conditioner_embedders" in sample:
+        return "sdxl"
+    return None
+
+
 def log(msg: str):
     sys.stderr.write(f"[image-generators] {msg}\n")
     sys.stderr.flush()
@@ -208,6 +229,10 @@ class SdxlImageGenerator(BaseImageGenerator):
         filename: str = ""
     ) -> bool:
         meta = meta or {}
+        # Structure first: tensor evidence beats metadata and file names
+        family = _lora_structure_family(header)
+        if family is not None:
+            return family == "sdxl"
         fn_lower = Path(filename).name.lower() if filename else ""
         base_ver = str(meta.get("ss_base_model_version") or meta.get("modelspec.architecture") or "").lower()
 
@@ -486,6 +511,10 @@ class Flux1ImageGenerator(BaseImageGenerator):
         filename: str = ""
     ) -> bool:
         meta = meta or {}
+        # Structure first: tensor evidence beats metadata and file names
+        family = _lora_structure_family(header)
+        if family is not None:
+            return family == "flux1"
         fn_lower = Path(filename).name.lower() if filename else ""
         if any(x in fn_lower for x in ("hunyuan", "krea2", "krea-2", "krea_2")) or _FLUX2_NAME_RGX.search(fn_lower) or _has_f_tag(fn_lower, 2):
             return False
@@ -1130,6 +1159,10 @@ class SdxlComfyImageGenerator(BaseImageGenerator):
         filename: str = ""
     ) -> bool:
         meta = meta or {}
+        # Structure first: tensor evidence beats metadata and file names
+        family = _lora_structure_family(header)
+        if family is not None:
+            return family == "sdxl"
         fn_lower = Path(filename).name.lower() if filename else ""
         if _OTHER_ARCH_NAME_RGX.search(fn_lower):
             return False

@@ -187,7 +187,9 @@ def detect_model_architecture_from_header(header: Dict[str, Any], filepath: str 
                     return "pony"
                 return strat.family
 
-    return detect_checkpoint_architecture(filepath)
+    # A readable header that no strategy recognises must not be guessed as SDXL: report it as unknown.
+    has_header = isinstance(header, dict) and bool(header)
+    return detect_checkpoint_architecture(filepath, default="unknown" if has_header else "sdxl")
 
 
 def detect_checkpoint_engine(filepath_or_name: Any) -> str:
@@ -238,10 +240,11 @@ def detect_lora_architecture(
     return "unknown"
 
 
-def detect_checkpoint_architecture(model_name: str) -> str:
+def detect_checkpoint_architecture(model_name: str, default: str = "sdxl") -> str:
     """
     Infers architecture category of a checkpoint from its identifier:
     'pony', 'sdxl', 'flux1', 'flux2', 'wan', 'ltx', 'sd15'.
+    `default` is returned when nothing in the name matches ('unknown' when the caller already inspected the tensors).
     """
     m = str(model_name or "").lower()
     from .generators.factory import get_model_strategies
@@ -254,4 +257,4 @@ def detect_checkpoint_architecture(model_name: str) -> str:
         return "hunyuan"
     if any(x in m for x in ("v1-5", "sd15", "sd_1_5", "1.5")):
         return "sd15"
-    return "sdxl"
+    return default
