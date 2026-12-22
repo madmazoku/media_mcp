@@ -787,7 +787,7 @@ def execute_scenario_pipeline(
 
                         generator = create_video_generator(b_engine_raw, settings=b_settings)
                         stride = int(getattr(generator, "temporal_stride", 4))
-                        latent_chain = bool(type(generator).chains_through_latents(b_settings))
+                        latent_chain = bool(generator.chains_through_latents(b_settings))
                         if overlap > 0 and not latent_chain:
                             log(f"Warning: {generator.name.upper()} cannot chain through latents; overlap={overlap}s ignored, using 1-frame tail-image chaining.")
                             overlap = 0.0
