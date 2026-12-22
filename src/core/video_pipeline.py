@@ -981,8 +981,12 @@ def execute_scenario_pipeline(
             except Exception as e:
                 log(f"Warning: Failed to copy anchor image to poster: {e}")
         else:
-            poster_path = ffmpeg_engine.extract_poster(final_path, poster_path)
-            poster_path = Path(poster_path).resolve().as_posix()
+            try:
+                poster_path = ffmpeg_engine.extract_poster(final_path, poster_path)
+                poster_path = Path(poster_path).resolve().as_posix()
+            except Exception as p_ex:
+                log(f"Warning: Failed to extract poster frame: {p_ex}")
+                poster_path = ""
 
         result_payload: Dict[str, Any] = {
             "run_prefix": run_prefix,
