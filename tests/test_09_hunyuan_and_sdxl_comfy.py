@@ -240,6 +240,51 @@ class TestHunyuanAndSdxlComfyGenerators(unittest.TestCase):
         self.assertEqual(captured_wf["create_video"]["inputs"]["images"], ["scale_core", 0])
         self.assertEqual(captured_wf["create_video"]["inputs"]["fps"], 48)
 
+    def test_hunyuan_core_slice_for_tail_image_chaining(self):
+        """Block 2+ drops the repeated first frame: ImageFromBatch(start=prefix_frames, length=core_frames) before post-processing."""
+        gen = HunyuanVideoGenerator(name="hunyuan")
+        req = VideoRequest(
+            prompt="continue the pan", image_path="tail.png", model="hunyuanvideo1.5_720p_i2v_fp16.safetensors",
+            width=848, height=480, num_frames=81, core_frames=80, prefix_frames=1, fps=24, fps_multiplier=2,
+        )
+        captured = {}
+
+        def mock_queue(wf):
+            captured.update(wf)
+            return True, "pid"
+
+        def mock_wait(pid, timeout=1800, progress_callback=None):
+            return True, {"outputs": {"save_video": {"videos": [{"filename": "out.mp4", "subfolder": ""}]}}}
+
+        with patch("pathlib.Path.is_file", return_value=True), \
+             patch("core.comfy_client.upload_file_to_comfy", return_value="up.png"), \
+             patch("core.comfy_client.queue_prompt", side_effect=mock_queue), \
+             patch("core.comfy_client.wait_for_prompt", side_effect=mock_wait), \
+             patch("core.comfy_client.find_comfy_output_file", return_value=""), \
+             patch("core.comfy_client.download_output_file", return_value=b"x"), \
+             patch("core.discovery._locate_comfy_file", return_value=""):
+            res = gen.generate(req)
+        self.assertTrue(res.success)
+        sl = captured["slice_core"]
+        self.assertEqual((sl["inputs"]["batch_index"], sl["inputs"]["length"]), (1, 80))
+        self.assertEqual(captured["vfi_core"]["inputs"]["frames"], ["slice_core", 0])
+
+    def test_hunyuan_refuses_latent_prefix(self):
+        gen = HunyuanVideoGenerator(name="hunyuan")
+        req = VideoRequest(prompt="x", image_path="a.png", prefix_latent_path="p.latent")
+        res = gen.generate(req)
+        self.assertFalse(res.success)
+        self.assertIn("latent-prefix", res.error)
+
+    def test_pipeline_flags_and_validator_ignore_latent_overlap_for_hunyuan(self):
+        from core import video_pipeline as vp
+        from core.generators.video_generators import WanFastVideoGenerator
+        self.assertFalse(HunyuanVideoGenerator.supports_latent_prefix)
+        self.assertTrue(WanFastVideoGenerator.supports_latent_prefix)
+        scenes = [{"scene_name": "S", "blocks": [{"name": "a", "duration": 4.0, "overlap": 1.0}, {"name": "b", "duration": 5.0}]}]
+        # hunyuan @24fps: block 2 = 1 prefix + 4*30 = 121 <= 129 (the 25-frame latent prefix would give 145 and fail)
+        self.assertEqual(vp.collect_scenario_timing_errors(scenes, "hunyuan", 24), [])
+
     def test_schema_validations(self):
         """Verifies schema validation for both new engines."""
         # Valid sdxl-comfy payload

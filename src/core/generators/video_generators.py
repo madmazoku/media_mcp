@@ -35,6 +35,7 @@ class BaseVideoGenerator(BaseGenerator):
     temporal_stride: int = 4
     spatial_stride: int = 16
     default_fps: int = 16
+    supports_latent_prefix: bool = True  # False: blocks chain only through the 1-frame tail image
     max_frames: int = 97
     native_horizon_frames: int = 81
     default_sampler: str = "euler"
@@ -1445,6 +1446,7 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
     default_fps = 24
     max_frames = 129
     native_horizon_frames = 81
+    supports_latent_prefix = False  # no prefix-lock node for HunyuanVideo 1.5: chain through tail images
 
     @classmethod
     def resolve_components(
@@ -1547,6 +1549,12 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
         req_hash = uuid.uuid4().hex[:6]
         prefix_str = request.run_prefix or f"{timestamp}-{req_hash}"
         out_video_name = request.out_video_name or f"{prefix_str}-hunyuan.mp4"
+
+        if request.prefix_latent_path:
+            return GenerationResult(
+                success=False,
+                error="HunyuanVideo does not support latent-prefix chaining; chain blocks through the tail image (overlap = 0)."
+            )
 
         # Verify anchor image for I2V
         image_path = request.image_path
@@ -1695,6 +1703,19 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
         }
 
         video_images_input = ["vae_decode", 0]
+        # 1-frame I2V chaining: the first decoded frame repeats the previous block's last frame, drop it
+        slice_start = int(request.prefix_frames) if request.prefix_frames > 0 else 0
+        if request.core_frames is not None and request.core_frames < num_frames:
+            wf["slice_core"] = {
+                "class_type": "ImageFromBatch",
+                "inputs": {
+                    "image": ["vae_decode", 0],
+                    "batch_index": slice_start,
+                    "length": int(request.core_frames)
+                }
+            }
+            video_images_input = ["slice_core", 0]
+            log(f"Configured ComfyUI ImageFromBatch core (Hunyuan): start={slice_start}, length={request.core_frames}")
         if fps_mult > 1:
             wf["vfi_core"] = {
                 "inputs": {

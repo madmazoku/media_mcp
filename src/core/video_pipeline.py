@@ -389,6 +389,14 @@ def collect_scenario_timing_errors(
             clip_duration = float(blk.get("duration", 5.0))
             prefix_duration = float(blocks[b_idx - 1].get("overlap") or 0.0) if b_idx > 0 else 0.0
             overlap_duration = float(blk.get("overlap") or 0.0) if b_idx < len(blocks) - 1 else 0.0
+            if prefix_duration > 0 and b_idx > 0:
+                prev_engine = str(blocks[b_idx - 1].get("engine") or sc_engine or default_engine).lower()
+                try:
+                    chain_ok = bool(get_video_generator_class(prev_engine).supports_latent_prefix) and bool(gen_cls.supports_latent_prefix)
+                except Exception:
+                    chain_ok = True
+                if not chain_ok:
+                    prefix_duration = 0.0  # runtime falls back to 1-frame tail-image chaining
 
             if overlap_duration >= clip_duration:
                 errors.append(
@@ -778,6 +786,10 @@ def execute_scenario_pipeline(
 
                         generator = create_video_generator(b_engine_raw, settings=b_settings)
                         stride = int(getattr(generator, "temporal_stride", 4))
+                        latent_chain = bool(getattr(generator, "supports_latent_prefix", True))
+                        if overlap > 0 and not latent_chain:
+                            log(f"Warning: {generator.name.upper()} cannot chain through latents; overlap={overlap}s ignored, using 1-frame tail-image chaining.")
+                            overlap = 0.0
 
                         block_prefix = f"{run_prefix}-s{scene_idx:03d}-b{block_idx:03d}"
                         out_core_name = f"{block_prefix}-core.mp4"
@@ -816,7 +828,7 @@ def execute_scenario_pipeline(
                             k_core = core_latent_count(dur, fps, stride)
                             core_frames = stride * k_core + 1
                             num_frames = core_frames
-                        elif next_tail_latent and Path(next_tail_latent).is_file():
+                        elif latent_chain and next_tail_latent and Path(next_tail_latent).is_file():
                             start_img = None
                             pref_latent = next_tail_latent
                             k_pref_lat = read_latent_temporal_frames(pref_latent, default=next_tail_latent_count)
