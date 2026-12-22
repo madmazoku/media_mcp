@@ -128,19 +128,6 @@
         {
           "if": {
             "properties": {
-              "engine": { "const": "flux2" }
-            },
-            "required": ["engine"]
-          },
-          "then": {
-            "not": {
-              "required": ["loras"]
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
               "engine": { "const": "krea2" }
             },
             "required": ["engine"]

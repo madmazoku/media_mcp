@@ -23,8 +23,8 @@ def get_launcher_cmd() -> str:
 
 
 TOOL_DESCRIPTIONS: Dict[str, str] = {
-    "image_generate": "Generate high-quality images via SDXL/Pony (Automatic1111) or FLUX.1/FLUX.2 (ComfyUI) using a unified image_spec dictionary.",
-    "video_generate": "Generate multi-scene or single-block videos asynchronously using Wan 2.2 Fast (wan-fast), Wan 2.2 Full (wan-full), or LTX-Video (ltx) with 5D Latent-Chaining. Synchronously validates and returns run_prefix immediately.",
+    "image_generate": "Generate high-quality images via SDXL/Pony (Automatic1111 or ComfyUI), FLUX.1, FLUX.2 or Krea 2 (ComfyUI) using a unified image_spec dictionary. Supports text-to-image, img2img, inpaint and outpaint.",
+    "video_generate": "Generate multi-scene or single-block videos asynchronously using Wan 2.2 Fast (wan-fast), Wan 2.2 Full (wan-full), LTX-Video (ltx) or HunyuanVideo (hunyuan) with 5D Latent-Chaining. Synchronously validates and returns run_prefix immediately.",
     "media_get_job": "Poll or retrieve the status, progress, and completed video/poster outputs of an asynchronous video generation job by run_prefix. Supports blocking wait.",
     "media_remove_job": "Cancel a queued or active video generation job, or remove completed job metadata from the server registry.",
     "media_get_models": "Inspect installed checkpoint and UNET models across image and video engines. Returns invariant tree structure filtered by type or engine.",

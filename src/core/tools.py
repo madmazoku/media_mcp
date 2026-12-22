@@ -549,13 +549,13 @@ class CoreTool:
 CORE_TOOLS: Dict[str, CoreTool] = {
     "image_generate": CoreTool(
         name="image_generate",
-        description="Generate high-quality images via SDXL/Pony (Automatic1111) or FLUX.1/FLUX.2 (ComfyUI) using a unified image_spec dictionary.",
+        description="Generate high-quality images via SDXL/Pony (Automatic1111 or ComfyUI), FLUX.1, FLUX.2 or Krea 2 (ComfyUI) using a unified image_spec dictionary. Supports text-to-image, img2img, inpaint and outpaint.",
         handler=execute_image_generate,
         takes_progress=True,
     ),
     "video_generate": CoreTool(
         name="video_generate",
-        description="Generate multi-scene or single-block videos asynchronously using Wan 2.2 Fast (wan-fast), Wan 2.2 Full (wan-full), or LTX-Video (ltx) with 5D Latent-Chaining. Synchronously validates and returns run_prefix immediately.",
+        description="Generate multi-scene or single-block videos asynchronously using Wan 2.2 Fast (wan-fast), Wan 2.2 Full (wan-full), LTX-Video (ltx) or HunyuanVideo (hunyuan) with 5D Latent-Chaining. Synchronously validates and returns run_prefix immediately.",
         handler=execute_video_generate,
     ),
     "media_get_job": CoreTool(
