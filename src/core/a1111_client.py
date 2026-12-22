@@ -4,6 +4,7 @@
 Automatic1111 WebUI HTTP client for SD 1.5, SDXL, and Pony models.
 """
 
+import re
 import sys
 from typing import Dict, Any, Optional, List
 import requests
@@ -70,6 +71,27 @@ def get_current_model() -> Optional[str]:
         return opt.get("sd_model_checkpoint")
     except Exception:
         return None
+
+
+_CHECKPOINT_HASH_SUFFIX_RGX = re.compile(r"\s*\[[0-9a-fA-F]{6,}\]\s*$")
+_CHECKPOINT_EXTENSIONS = (".safetensors", ".ckpt", ".pt")
+
+
+def _checkpoint_key(name: str) -> str:
+    """Canonical form of an A1111 checkpoint title/name: no [hash] suffix, no extension, forward slashes, lower case."""
+    key = _CHECKPOINT_HASH_SUFFIX_RGX.sub("", str(name or "")).strip().replace("\\", "/").lower()
+    for ext in _CHECKPOINT_EXTENSIONS:
+        if key.endswith(ext):
+            key = key[: -len(ext)]
+            break
+    return key
+
+
+def is_same_checkpoint(requested: str, current: Optional[str]) -> bool:
+    """True only when both names identify the same checkpoint (exact match after normalisation, never a substring)."""
+    if not requested or not current:
+        return False
+    return _checkpoint_key(requested) == _checkpoint_key(current)
 
 
 def set_model(model_title: str) -> bool:

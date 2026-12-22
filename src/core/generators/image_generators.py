@@ -252,7 +252,7 @@ class SdxlImageGenerator(BaseImageGenerator):
             return GenerationResult(success=False, error="Parameter 'model' is required for SDXL image generation.")
 
         current_model = a1111_client.get_current_model() or ""
-        if not current_model or model.lower() not in current_model.lower():
+        if not a1111_client.is_same_checkpoint(model, current_model):
             log(f"Switching A1111 model to: {model}")
             if not a1111_client.set_model(model):
                 return GenerationResult(
