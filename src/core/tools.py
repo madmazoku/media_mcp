@@ -23,6 +23,7 @@ from . import (
     discovery,
     comfy_client,
     a1111_client,
+    gpu_lock,
 )
 from .job_manager import JOB_MANAGER, JobRecord
 
@@ -34,6 +35,7 @@ def log(msg: str):
 
 TOPOLOGICAL_CORE_MODULES = [
     "core.config",
+    "core.gpu_lock",
     "core.schema_validator",
     "core.lora_inspector",
     "core.comfy_client",
@@ -147,7 +149,7 @@ def reload_core_modules() -> List[str]:
 # Individual Tool Executors & GPU Serialization
 # ---------------------------------------------------------------------------
 
-_GPU_LOCK = threading.Lock()
+_GPU_LOCK = gpu_lock.GpuLock(gpu_lock.default_lock_path)
 _VIDEO_JOB_QUEUE: queue.Queue = queue.Queue()
 _VIDEO_WORKER_THREAD: Optional[threading.Thread] = None
 _VIDEO_WORKER_LOCK = threading.Lock()
