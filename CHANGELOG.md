@@ -14,6 +14,13 @@ Review fixes (code review of the whole project). Nothing in this release was exe
 - SSE server binds to `127.0.0.1` by default (new config keys `media_mcp_host`, `media_mcp_token`, `media_mcp_allowed_origins`; `--host=` flag). Optional bearer token, `Origin` allow-list (DNS-rebinding guard), `Content-Type: application/json` enforced (415), 10 MiB body cap, media file serving limited to the artifact directories and an extension allow-list.
 
 ### Fixed
+- `POST /messages?session_id=<unknown>` answers 404 `Session not found` instead of silently handling the request statelessly.
+- `media_interrupt` reports `interrupted: false` (and says so) when nothing was running, instead of always claiming success.
+- `media_reload_modules` waits for the GPU lock (5 s) and refuses while a generation is running, instead of swapping module objects under a running generator.
+- LTX settings: the pre-0.20 key `text_encoder_proj` is honoured again (the new name `text_encoder_projection` wins when both are set).
+- `video_generate` tool description no longer claims that LTX/Hunyuan cannot chain through latents.
+- Custom ComfyUI nodes: the prefix-fitting code shared by `LTXLatentPrefixToVideo` and `HunyuanLatentPrefixToVideo` lives in `prefix_utils.py` (ComfyUI restart required to load it).
+- Test hygiene: an image-engine test no longer writes a `*-spec.json` into the working directory.
 - LTX prefix-lock ramp no longer collapses to a constant (`torch.linspace(...)[1:-1]`).
 - Hunyuan: `ImageScale` input name, RIFE interpolation node restored, null-safe LoRA parameters.
 - ffmpeg engine: no stdin hangs, timeouts, stderr tail in errors, `get_duration`/`extract_poster` raise instead of returning silent defaults, unique concat list with quote escaping and cleanup; poster failure is non-fatal.

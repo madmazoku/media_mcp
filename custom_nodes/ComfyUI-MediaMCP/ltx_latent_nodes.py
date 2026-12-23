@@ -21,6 +21,8 @@ import torch
 import comfy.model_management
 import comfy.utils
 
+from .prefix_utils import fit_prefix_to_canvas, prefix_noise_mask
+
 
 class LTXLatentPrefixToVideo:
     """
@@ -49,45 +51,16 @@ class LTXLatentPrefixToVideo:
         samples = latent["samples"].clone()
         src_samples = prefix_latent["samples"]
 
-        device = samples.device
-        dtype = samples.dtype
+        # src_samples shape: [B, 128, T, H, W] for LTX-2.3; matched to the canvas' batch and spatial size
+        p_samples, k = fit_prefix_to_canvas(src_samples, samples)
 
-        # src_samples shape: [B, 128, T, H, W] for LTX-2.3
-        p_samples = src_samples.to(device=device, dtype=dtype)
-
-        # Match batch size if needed
-        if p_samples.shape[0] < samples.shape[0]:
-            p_samples = p_samples.repeat(samples.shape[0], 1, 1, 1, 1)
-        elif p_samples.shape[0] > samples.shape[0]:
-            p_samples = p_samples[:samples.shape[0]]
-
-        # Match spatial dimensions if needed (LTX latent spatial stride is 32)
-        if p_samples.shape[-2:] != samples.shape[-2:]:
-            p_samples = comfy.utils.common_upscale(
-                p_samples, samples.shape[-1], samples.shape[-2], "bilinear", "center"
-            )
-
-        k = min(p_samples.shape[2], samples.shape[2])
-
-        # 1. In-canvas latent injection: pin the prefix frames directly into the canvas
+        # In-canvas latent injection: pin the prefix frames directly into the canvas
         samples[:, :, :k] = p_samples[:, :, :k]
 
-        # 2. Diffusion Forcing: build denoise mask
-        # 0.0 = completely preserved (no noise added / no denoise)
-        # 1.0 = fully diffused
-        noise_mask = torch.ones(
-            (samples.shape[0], 1, samples.shape[2], 1, 1),
-            dtype=torch.float32,
-            device=device,
-        )
-
-        unmasked_val = max(0.0, 1.0 - float(strength))
-        noise_mask[:, :, :k] = unmasked_val
-
+        # Diffusion Forcing: 0.0 = completely preserved (no noise added / no denoise), 1.0 = fully diffused.
         # No mask ramp after the prefix: frames k.. hold an EMPTY canvas, so any mask value below 1.0 there
-        # drags them toward flat gray instead of smoothing the seam. (ramp_latents is a CFG ramp, Wan only.)
-
+        # drags them toward flat gray instead of smoothing the seam. (ramp_latents is a CFG ramp, Wan/Hunyuan only.)
         out = dict(latent)
         out["samples"] = samples
-        out["noise_mask"] = noise_mask
+        out["noise_mask"] = prefix_noise_mask(samples, k, strength)
         return (out,)

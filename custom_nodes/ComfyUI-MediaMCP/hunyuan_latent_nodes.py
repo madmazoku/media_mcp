@@ -16,8 +16,9 @@ breaks). This node does the same job directly from a latent:
 from __future__ import annotations
 import torch
 import comfy.model_management
-import comfy.utils
 import node_helpers
+
+from .prefix_utils import fit_prefix_to_canvas, prefix_noise_mask
 
 
 class HunyuanLatentPrefixToVideo:
@@ -42,15 +43,7 @@ class HunyuanLatentPrefixToVideo:
 
     def execute(self, positive, negative, latent, prefix_latent, strength=1.0):
         samples = latent["samples"].clone()
-        device = comfy.model_management.intermediate_device()
-        prefix = prefix_latent["samples"].to(device=samples.device, dtype=samples.dtype)
-
-        if prefix.shape[0] != samples.shape[0]:
-            prefix = prefix[:1].repeat(samples.shape[0], 1, 1, 1, 1)
-        if prefix.shape[-2:] != samples.shape[-2:]:
-            prefix = comfy.utils.common_upscale(prefix, samples.shape[-1], samples.shape[-2], "bilinear", "center")
-
-        k = min(prefix.shape[2], samples.shape[2])
+        prefix, k = fit_prefix_to_canvas(prefix_latent["samples"], samples)
         samples[:, :, :k] = prefix[:, :, :k]
 
         concat_image = torch.zeros_like(samples)
@@ -63,10 +56,7 @@ class HunyuanLatentPrefixToVideo:
         positive = node_helpers.conditioning_set_values(positive, values)
         negative = node_helpers.conditioning_set_values(negative, values)
 
-        noise_mask = torch.ones((samples.shape[0], 1, samples.shape[2], 1, 1), dtype=torch.float32, device=samples.device)
-        noise_mask[:, :, :k] = max(0.0, 1.0 - float(strength))
-
         out = dict(latent)
         out["samples"] = samples
-        out["noise_mask"] = noise_mask
+        out["noise_mask"] = prefix_noise_mask(samples, k, strength)
         return (positive, negative, out)

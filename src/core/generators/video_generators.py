@@ -961,6 +961,9 @@ class LtxVideoGenerator(BaseVideoGenerator):
             "passes": None,  # None = auto (single pass only for blocks that chain through latents)
         }
         if settings:
+            # 'text_encoder_proj' was the pre-0.20 spelling; keep honouring it instead of silently ignoring it
+            if settings.get("text_encoder_proj") and not settings.get("text_encoder_projection"):
+                comps["text_encoder_projection"] = settings["text_encoder_proj"]
             for k in list(comps):
                 if k in settings and settings[k] is not None:
                     comps[k] = settings[k]
