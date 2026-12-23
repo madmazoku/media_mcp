@@ -16,6 +16,11 @@ Review fixes (code review of the whole project). Nothing in this release was exe
 ### Changed
 - Wan `shift`, the wan-fast distillation LoRA names/strength and the LTX model-file aliases (`unet_fp8`, `unet_bf16`, `unet_sulphur_fp8`, `unet_sulphur_bf16`) moved from inline literals into `resolve_components()`. Defaults are identical; each can be overridden through the video settings.
 
+### Refactored
+- Wan, LTX and Hunyuan share one `_append_video_output` (RIFE VFI, rescale, CreateVideo, SaveVideo) instead of three copies; graphs are unchanged (snapshot tests added).
+- `image_engine.generate_image` split into small helpers (size/fit validation, run naming, mask loading, source normalisation, spec writing); behaviour and error messages are unchanged.
+- Checkpoint name fallback no longer takes any "1.5" in a file name for SD 1.5 (`ace_step_1.5...` was reported as `sd15`); real SD 1.5 name patterns still match. Verified against every model header under `ComfyUI/models`: structure alone classifies all of them as before.
+
 ### Fixed
 - `POST /messages?session_id=<unknown>` answers 404 `Session not found` instead of silently handling the request statelessly.
 - `media_interrupt` reports `interrupted: false` (and says so) when nothing was running, instead of always claiming success.

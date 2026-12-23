@@ -158,5 +158,34 @@ class VideoOutputBuilderTests(unittest.TestCase):
         self.assertEqual((wf["scale_core"]["inputs"]["width"], wf["scale_core"]["inputs"]["height"]), (416, 224))
 
 
+class ImageRequestValidationTests(unittest.TestCase):
+    """generate_image keeps answering validation problems as structured errors after being split into helpers."""
+
+    def _err(self, params):
+        from core import image_engine
+        ok, path, _, meta = image_engine.generate_image(params)
+        self.assertFalse(ok)
+        self.assertIsNone(path)
+        return meta["error"]
+
+    def test_missing_arguments(self):
+        self.assertIn("'prompt'", self._err({"engine": "sdxl", "model": "m"}))
+        self.assertIn("'engine'", self._err({"prompt": "x", "model": "m"}))
+        self.assertIn("Unsupported image engine", self._err({"prompt": "x", "engine": "nope", "model": "m"}))
+        self.assertIn("'model'", self._err({"prompt": "x", "engine": "sdxl"}))
+
+    def test_fit_and_size_rules(self):
+        base = {"prompt": "x", "engine": "sdxl", "model": "m"}
+        self.assertIn("requires 'image_path'", self._err({**base, "fit": "crop"}))
+        self.assertIn("Invalid fit mode", self._err({**base, "fit": "stretch", "image_path": "a.png"}))
+        self.assertIn("both 'width' and 'height'", self._err({**base, "fit": "crop", "image_path": "a.png"}))
+        self.assertIn("cannot be combined", self._err({**base, "image_path": "a.png", "width": 512}))
+        self.assertIn("requires 'image_path'", self._err({**base, "mask_path": "m.png"}))
+
+    def test_missing_source_image(self):
+        err = self._err({"prompt": "x", "engine": "sdxl", "model": "m", "image_path": "definitely-missing-123.png"})
+        self.assertIn("not found on disk", err)
+
+
 if __name__ == "__main__":
     unittest.main()
