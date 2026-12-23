@@ -193,6 +193,9 @@ def handle_jsonrpc(req: dict) -> Optional[dict]:
 _RANGE_RGX = re.compile(r"^bytes=(\d*)-(\d*)$")
 _IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 _VIDEO_TYPES = {".mp4": "video/mp4"}
+_UPLOAD_EXTENSIONS = frozenset(_IMAGE_TYPES)  # only images are accepted, and only if they open as images
+_UPLOAD_CHUNK = 1024 * 1024
+_UPLOAD_DRAIN_CAP = 64 * 1024 * 1024  # a rejected upload is read off the socket up to this size so the client sees the reply, not a reset
 _CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
 
@@ -326,12 +329,38 @@ class MediaSseHandler(BaseHTTPRequestHandler):
             self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges")
 
+    def _drain_request_body(self, cap: int) -> None:
+        """Consumes the announced request body (up to `cap` bytes) before an early error reply.
+
+        Replying and closing with unread request data makes the TCP stack reset the connection (seen on Windows), and the
+        client then never learns the status code. Bodies larger than `cap` are not read; the connection is closed instead.
+        """
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            return
+        if length > cap:
+            self.close_connection = True
+            return
+        try:
+            while length > 0:
+                chunk = self.rfile.read(min(_UPLOAD_CHUNK, length))
+                if not chunk:
+                    break
+                length -= len(chunk)
+        except _CLIENT_GONE:
+            self.close_connection = True
+
     def _guard_control_plane(self) -> bool:
         """Origin + bearer-token gate for the SSE and /messages endpoints. Sends the error and returns False."""
         if not self._origin_allowed():
+            self._drain_request_body(MAX_REQUEST_BODY_BYTES)
             self.send_error(403, "Origin not allowed")
             return False
         if not self._authorized():
+            self._drain_request_body(MAX_REQUEST_BODY_BYTES)
             self.send_response(401)
             self.send_header("WWW-Authenticate", 'Bearer realm="media-mcp"')
             self.send_header("Content-Length", "0")
@@ -356,7 +385,7 @@ class MediaSseHandler(BaseHTTPRequestHandler):
             return
         self.send_response(204)
         self._send_cors_headers()
-        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, Range")
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -423,6 +452,82 @@ class MediaSseHandler(BaseHTTPRequestHandler):
                 _SSE_CLIENTS.pop(session_id, None)
         else:
             self.send_error(404, "Not Found")
+
+    def _reject_upload(self, status: int, message: str) -> None:
+        """Answers an upload error after consuming the announced body (bounded), so the client reads the status."""
+        self._drain_request_body(_UPLOAD_DRAIN_CAP)
+        self.close_connection = True
+        self.send_error(status, message)
+
+    def do_PUT(self):
+        """PUT /upload/<file name>: raw bytes (Content-Type: application/octet-stream) -> {'path': <server path>}.
+
+        The returned path can be used in any *_path argument of the tools; files older than a day are purged.
+        """
+        parsed = urllib.parse.urlparse(self.path)
+        if not parsed.path.startswith("/upload/"):
+            self.send_error(404, "Not Found")
+            return
+        if not self._guard_control_plane():
+            return
+        # Not a CORS "simple" content type, so a web page cannot fire this without a preflight.
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self.send_error(411, "Valid Content-Length required")
+            return
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/octet-stream":
+            self._reject_upload(415, "Content-Type must be application/octet-stream")
+            return
+        name = urllib.parse.unquote(parsed.path[len("/upload/"):])
+        if not name or name != Path(name).name or ":" in name or "\\" in name or name.startswith("."):
+            self._reject_upload(400, "Invalid file name")
+            return
+        suffix = Path(name).suffix.lower()
+        if suffix not in _UPLOAD_EXTENSIONS:
+            self._reject_upload(415, f"Unsupported file type '{suffix}'")
+            return
+        max_bytes = int(config.MEDIA_MCP_MAX_UPLOAD_MB) * 1024 * 1024
+        if length <= 0:
+            self._reject_upload(400, "Empty upload")
+            return
+        if length > max_bytes:
+            self._reject_upload(413, f"Upload larger than {config.MEDIA_MCP_MAX_UPLOAD_MB} MiB")
+            return
+
+        config.cleanup_temp_dir()
+        target_dir = config.get_temp_dir() / "uploads"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / f"{uuid.uuid4().hex[:8]}-{re.sub(r'[^A-Za-z0-9._-]', '_', name)}"
+        received = 0
+        try:
+            with open(target, "wb") as f:
+                while received < length:
+                    chunk = self.rfile.read(min(_UPLOAD_CHUNK, length - received))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    received += len(chunk)
+            if received != length:
+                target.unlink(missing_ok=True)
+                self.send_error(400, "Upload ended before Content-Length bytes arrived")
+                return
+            try:
+                from PIL import Image
+                with Image.open(target) as im:
+                    detected = im.format
+                    im.verify()
+                if detected not in ("PNG", "JPEG", "WEBP"):
+                    raise ValueError(detected)
+            except Exception:
+                target.unlink(missing_ok=True)
+                self.send_error(415, "File is not a readable PNG, JPEG or WEBP image")
+                return
+        except _CLIENT_GONE:
+            target.unlink(missing_ok=True)
+            return
+        self._reply_json(201, {"path": target.resolve().as_posix(), "bytes": received, "name": target.name})
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -524,6 +629,10 @@ def run_sse_server(host: Optional[str] = None, port: Optional[int] = None):
         )
     server = MediaSseServer((host, port), MediaSseHandler)
     server.daemon_threads = True
+    try:
+        config.cleanup_temp_dir(force=True)
+    except Exception as ex:
+        log(f"Temp cleanup skipped: {ex}")
     log(f"Media MCP Unified SSE Server listening on http://{host}:{port}/sse")
     log(f"For Open-WebUI URL: http://host.docker.internal:{port}/sse")
     try:

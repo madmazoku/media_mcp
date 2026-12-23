@@ -647,7 +647,10 @@ def execute_tool(
         }
 
     args = dict(payload or {})
-
+    try:
+        config.cleanup_temp_dir()
+    except Exception as ex:  # housekeeping must never fail a request
+        log(f"Temp cleanup skipped: {ex}")
     # 1. Environment configuration check (Fail-Fast for all tools)
     if not config.is_configured():
         err_msg = (
