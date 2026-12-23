@@ -455,6 +455,14 @@ class SdxlImageGenerator(BaseImageGenerator):
                 if "override_settings" not in payload:
                     payload["override_settings"] = {}
                 payload["override_settings"]["overlay_inpaint"] = False
+                soft = self.settings.get("soft_inpainting", True)
+                if soft:
+                    # A1111 built-in "Soft Inpainting" (extensions-builtin): a gradient mask becomes a per-pixel
+                    # preservation strength, so the transition band blends instead of leaving a seam.
+                    # Args: schedule bias, preservation strength, transition contrast boost, mask influence,
+                    # difference threshold, difference contrast (A1111 defaults unless overridden).
+                    params = self.settings.get("soft_inpainting_params") or [1, 0.5, 4, 0, 0.5, 2]
+                    payload["alwayson_scripts"] = {"Soft Inpainting": {"args": [True, *params]}}
 
         cb = request.progress_callback or _IMAGE_PROGRESS_CALLBACK
         stop_event = threading.Event()
