@@ -156,6 +156,21 @@ _VIDEO_WORKER_THREAD: Optional[threading.Thread] = None
 _VIDEO_WORKER_LOCK = threading.Lock()
 
 
+def purge_stale_files(directory: Path, max_age_sec: float) -> None:
+    """Best-effort removal of files older than max_age_sec from a temp upload folder."""
+    import time
+    cutoff = time.time() - max_age_sec
+    try:
+        for p in Path(directory).iterdir():
+            try:
+                if p.is_file() and p.stat().st_mtime < cutoff:
+                    p.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def execute_image_generate(args: Dict[str, Any], progress_cb: Optional[Callable] = None) -> Dict[str, Any]:
     with _GPU_LOCK:
         from . import image_engine
@@ -647,7 +662,6 @@ def execute_tool(
         }
 
     args = dict(payload or {})
-
     # 1. Environment configuration check (Fail-Fast for all tools)
     if not config.is_configured():
         err_msg = (
