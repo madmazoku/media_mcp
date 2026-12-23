@@ -187,5 +187,48 @@ class ImageRequestValidationTests(unittest.TestCase):
         self.assertIn("not found on disk", err)
 
 
+class ComfyImageHelperTests(unittest.TestCase):
+    def setUp(self):
+        from core.generators.image_generators import BaseImageGenerator
+        self.base = BaseImageGenerator
+
+    def test_model_only_lora_chain_skips_disabled_entries(self):
+        wf = {}
+        model, clip = self.base._chain_loras(
+            wf, [{"name": "a.safetensors", "strength": 0.5}, {"name": "none"}, {"name": "b.safetensors"}],
+            ["1", 0], start_id=20,
+        )
+        self.assertEqual(sorted(wf), ["20", "21"])
+        self.assertEqual(wf["20"]["class_type"], "LoraLoaderModelOnly")
+        self.assertEqual(wf["20"]["inputs"]["model"], ["1", 0])
+        self.assertEqual(wf["21"]["inputs"]["model"], ["20", 0])
+        self.assertEqual((model, clip), (["21", 0], None))
+
+    def test_lora_chain_with_clip_patches_both(self):
+        wf = {}
+        model, clip = self.base._chain_loras(wf, [{"name": "a.safetensors", "strength": 0.4}], ["1", 0], start_id=20, clip=["1", 1])
+        self.assertEqual(wf["20"]["class_type"], "LoraLoader")
+        self.assertEqual(wf["20"]["inputs"]["clip"], ["1", 1])
+        self.assertEqual(wf["20"]["inputs"]["strength_clip"], 0.4)
+        self.assertEqual((model, clip), (["20", 0], ["20", 1]))
+
+    def test_no_loras_leaves_graph_and_references_alone(self):
+        wf = {}
+        self.assertEqual(self.base._chain_loras(wf, None, ["1", 0], start_id=20), (["1", 0], None))
+        self.assertEqual(wf, {})
+
+    def test_missing_input_file_is_a_failure_result(self):
+        from core.generators.image_generators import _GenerationFailure
+        with self.assertRaises(_GenerationFailure):
+            self.base._upload_input("definitely-missing.png", "run", "input", "Source image")
+
+    def test_result_metadata_modes(self):
+        from core.generators.base import ImageRequest
+        meta = self.base._result_metadata(ImageRequest(prompt="x"), {})
+        self.assertEqual(meta, {"mode": "txt2img"})
+        meta = self.base._result_metadata(ImageRequest(prompt="x", image_path="a.png", mask_path="m.png", denoise=0.5, fit="crop"), {})
+        self.assertEqual((meta["mode"], meta["denoise"], meta["mask_path"], meta["fit"]), ("inpaint", 0.5, "m.png", "crop"))
+
+
 if __name__ == "__main__":
     unittest.main()
