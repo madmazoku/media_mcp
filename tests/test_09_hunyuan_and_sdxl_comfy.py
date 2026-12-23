@@ -370,7 +370,12 @@ class TestHunyuanAndSdxlComfyGenerators(unittest.TestCase):
         mock_gen_result.image_path = "mock_output.png"
         mock_gen_result.metadata = {"engine": "sdxl-comfy", "seed": 42}
 
+        import tempfile
+        tmp_workflows = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_workflows.cleanup)
+        # the spec file must land in the (temporary) workflows dir, never next to the mocked image in the cwd
         with patch("core.image_engine.create_image_generator") as mock_create, \
+             patch("core.config.WORKFLOWS_DIR", tmp_workflows.name), \
              patch("pathlib.Path.is_file", return_value=True), \
              patch("PIL.Image.open") as mock_open:
             mock_gen_instance = MagicMock()
