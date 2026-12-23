@@ -1510,6 +1510,14 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
         if not unet_name:
             unet_name = "hunyuanvideo1.5_720p_i2v_fp16.safetensors"
 
+        # Cheap argument checks first: a bad request must not touch the disk (the model header read can be slow on a share)
+        has_prefix_latent = bool(request.prefix_latent_path and Path(str(request.prefix_latent_path)).is_file())
+        if request.prefix_latent_path and not has_prefix_latent:
+            return GenerationResult(success=False, error=f"Prefix latent file not found: {request.prefix_latent_path}")
+        image_path = request.image_path
+        if not has_prefix_latent and (not image_path or not Path(image_path).is_file()):
+            return GenerationResult(success=False, error=f"Anchor image is required for HunyuanVideo I2V generation (got: {image_path})")
+
         full_path = discovery._locate_comfy_file(unet_name, ("diffusion_models", "unet"))
         header = lora_inspector.read_safetensors_header(full_path) if full_path else None
         comps = self.resolve_components(model_name=unet_name, header=header, settings=self.settings)
@@ -1542,17 +1550,10 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
         prefix_str = request.run_prefix or f"{timestamp}-{req_hash}"
         out_video_name = request.out_video_name or f"{prefix_str}-hunyuan.mp4"
 
-        has_prefix_latent = bool(request.prefix_latent_path and Path(str(request.prefix_latent_path)).is_file())
-        if request.prefix_latent_path and not has_prefix_latent:
-            return GenerationResult(success=False, error=f"Prefix latent file not found: {request.prefix_latent_path}")
-
-        # Anchor image for I2V (a latent prefix replaces it as the start state of the block)
-        image_path = request.image_path
+        # Anchor image for I2V (a latent prefix replaces it as the start state of the block); presence was checked above
         uploaded_image_name = None
         prefix_latent_name = None
         if not has_prefix_latent:
-            if not image_path or not Path(image_path).is_file():
-                return GenerationResult(success=False, error=f"Anchor image is required for HunyuanVideo I2V generation (got: {image_path})")
             try:
                 uploaded_image_name = comfy_client.upload_file_to_comfy(
                     image_path,

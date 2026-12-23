@@ -30,6 +30,7 @@ from .generators import (
     VideoRequest,
     snap_to_16,
     snap_to_32,
+    snap_to_step,
 )
 
 
@@ -338,21 +339,45 @@ def tail_latent_count(overlap: float, fps: int, stride: int) -> int:
     return max(2, math.ceil((overlap_pixels - 1) / stride) + 1)
 
 
-def block_frame_budget(duration: float, prev_overlap: float, fps: int, stride: int, is_first: bool) -> Dict[str, int]:
+def size_adjustment_warning(engine: str, width: int, height: int) -> Optional[str]:
+    """Engines round the frame to their latent grid (LTX 64 px, others 16 px); tell the caller when that changes the size."""
+    try:
+        stride = int(get_video_generator_class(engine).spatial_stride)
+    except Exception:
+        return None
+    eff_w, eff_h = snap_to_step(width, step=stride, default=width), snap_to_step(height, step=stride, default=height)
+    if (eff_w, eff_h) == (int(width), int(height)):
+        return None
+    return (f"Requested {width}x{height} was rounded down to {eff_w}x{eff_h} "
+            f"({engine} renders on a {stride}-px grid); request a multiple of {stride} to get the exact size.")
+
+
+def frame_budget(mode: str, duration: float, fps: int, stride: int, prefix_latents: int = 0) -> Dict[str, int]:
     """
-    Exact frame arithmetic of a diffusion block, identical to what the runtime submits:
-      first block          core = stride*k + 1, no prefix
-      latent chaining      prefix = (k_prev_tail - 1)*stride + 1, core = stride*k
-      1-frame I2V chaining prefix = 1,                           core = stride*k
+    Frame arithmetic of one diffusion block (the single source of truth for the validator and the runtime):
+      "start"   no previous block to continue: core = stride*k + 1, no prefix
+      "latent"  chaining through tail latents:  prefix = (prefix_latents - 1)*stride + 1, core = stride*k
+      "image"   1-frame I2V chaining:           prefix = 1,                               core = stride*k
     """
+    if mode not in ("start", "latent", "image"):
+        raise ValueError(f"Unknown frame budget mode: {mode}")
     k_core = core_latent_count(duration, fps, stride)
-    if is_first:
+    if mode == "start":
         prefix, core = 0, stride * k_core + 1
-    elif prev_overlap and prev_overlap > 0:
-        prefix, core = (tail_latent_count(prev_overlap, fps, stride) - 1) * stride + 1, stride * k_core
+    elif mode == "latent":
+        prefix, core = (max(1, int(prefix_latents)) - 1) * stride + 1, stride * k_core
     else:
         prefix, core = 1, stride * k_core
     return {"k_core": k_core, "prefix_frames": prefix, "core_frames": core, "num_frames": prefix + core}
+
+
+def block_frame_budget(duration: float, prev_overlap: float, fps: int, stride: int, is_first: bool) -> Dict[str, int]:
+    """Planned budget of a block from the scenario alone (what the validator checks); see frame_budget()."""
+    if is_first:
+        return frame_budget("start", duration, fps, stride)
+    if prev_overlap and prev_overlap > 0:
+        return frame_budget("latent", duration, fps, stride, tail_latent_count(prev_overlap, fps, stride))
+    return frame_budget("image", duration, fps, stride)
 
 
 def collect_scenario_timing_errors(
@@ -691,6 +716,10 @@ def execute_scenario_pipeline(
 
     all_block_cores: List[str] = []
     pipeline_warnings: List[str] = []
+    size_note = size_adjustment_warning(v_engine, width, height)
+    if size_note:
+        log(f"Warning: {size_note}")
+        pipeline_warnings.append(size_note)
     first_poster_path: Optional[str] = None
     first_anchor_res_meta: Dict[str, Any] = {}
     processed_blocks = 0
@@ -825,10 +854,7 @@ def execute_scenario_pipeline(
                         if b_idx == 0:
                             start_img = anchor_img_path
                             pref_latent = None
-                            pref_pixel_frames = 0
-                            k_core = core_latent_count(dur, fps, stride)
-                            core_frames = stride * k_core + 1
-                            num_frames = core_frames
+                            budget = frame_budget("start", dur, fps, stride)
                         elif latent_chain and next_tail_latent and Path(next_tail_latent).is_file():
                             start_img = None
                             pref_latent = next_tail_latent
@@ -836,25 +862,19 @@ def execute_scenario_pipeline(
                             if k_pref_lat <= 0:
                                 k_pref_lat = max(2, next_tail_latent_count)
                             log(f"Verified prefix latent temporal frames from header: latents={k_pref_lat}")
-                            pref_pixel_frames = (k_pref_lat - 1) * stride + 1
-                            k_core = core_latent_count(dur, fps, stride)
-                            core_frames = stride * k_core
-                            num_frames = pref_pixel_frames + core_frames
+                            budget = frame_budget("latent", dur, fps, stride, k_pref_lat)
                         elif next_tail_image and Path(next_tail_image).is_file():
                             start_img = next_tail_image
                             pref_latent = None
-                            k_core = core_latent_count(dur, fps, stride)
-                            pref_pixel_frames = 1
-                            core_frames = stride * k_core
-                            num_frames = stride * k_core + 1
-                            log(f"Configuring 1-frame I2V chaining from previous block: {Path(next_tail_image).name} (diffusing {num_frames} frames, slicing core 1..{core_frames})")
+                            budget = frame_budget("image", dur, fps, stride)
+                            log(f"Configuring 1-frame I2V chaining from previous block: {Path(next_tail_image).name} (diffusing {budget['num_frames']} frames, slicing core 1..{budget['core_frames']})")
                         else:
                             start_img = anchor_img_path
                             pref_latent = None
-                            pref_pixel_frames = 0
-                            k_core = core_latent_count(dur, fps, stride)
-                            core_frames = stride * k_core + 1
-                            num_frames = core_frames
+                            budget = frame_budget("start", dur, fps, stride)
+                        pref_pixel_frames = budget["prefix_frames"]
+                        core_frames = budget["core_frames"]
+                        num_frames = budget["num_frames"]
 
                         log(f"\n[{scene_name} : {b_name}] Engine: {generator.name.upper()}, Duration: {dur}s, Overlap: {overlap}s")
                         log(f"Quantized frames (stride={stride}): total={num_frames}, prefix={pref_pixel_frames}, core={core_frames}, next_tail_latents={tail_frames}")

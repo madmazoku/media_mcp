@@ -273,13 +273,15 @@
           "type": "integer",
           "minimum": 64,
           "multipleOf": 16,
-          "default": 832
+          "default": 832,
+          "description": "Frame width in pixels. Engines round down to their latent grid (LTX: multiple of 64, others: 16); the result then reports a warning with the size actually rendered."
         },
         "height": {
           "type": "integer",
           "minimum": 64,
           "multipleOf": 16,
-          "default": 480
+          "default": 480,
+          "description": "Frame height in pixels. Engines round down to their latent grid (LTX: multiple of 64, others: 16); the result then reports a warning with the size actually rendered."
         },
         "fps": {
           "type": "integer",
@@ -375,13 +377,15 @@
           "type": "integer",
           "minimum": 64,
           "multipleOf": 16,
-          "default": 832
+          "default": 832,
+          "description": "Frame width in pixels. Engines round down to their latent grid (LTX: multiple of 64, others: 16); the result then reports a warning with the size actually rendered."
         },
         "height": {
           "type": "integer",
           "minimum": 64,
           "multipleOf": 16,
-          "default": 480
+          "default": 480,
+          "description": "Frame height in pixels. Engines round down to their latent grid (LTX: multiple of 64, others: 16); the result then reports a warning with the size actually rendered."
         },
         "fps": {
           "type": "integer",

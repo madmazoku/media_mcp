@@ -277,6 +277,16 @@ class TestHunyuanAndSdxlComfyGenerators(unittest.TestCase):
         self.assertFalse(res.success)
         self.assertIn("Prefix latent file not found", res.error)
 
+    def test_hunyuan_bad_request_does_not_touch_the_disk(self):
+        gen = HunyuanVideoGenerator(name="hunyuan")
+        with patch("core.discovery._locate_comfy_file") as locate, \
+             patch("core.lora_inspector.read_safetensors_header") as read_header:
+            res = gen.generate(VideoRequest(prompt="x", image_path="missing.png"))
+        self.assertFalse(res.success)
+        self.assertIn("Anchor image is required", res.error)
+        locate.assert_not_called()
+        read_header.assert_not_called()
+
     def test_hunyuan_latent_prefix_workflow(self):
         gen = HunyuanVideoGenerator(name="hunyuan")
         req = VideoRequest(
