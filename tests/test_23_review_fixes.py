@@ -10,7 +10,7 @@ SRC_DIR = Path(__file__).resolve().parent.parent / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from core.generators import LtxVideoGenerator
+from core.generators import LtxVideoGenerator, WanFastVideoGenerator
 
 
 class LegacyLtxSettingsTests(unittest.TestCase):
@@ -68,6 +68,50 @@ class FrameBudgetTests(unittest.TestCase):
         from core import video_pipeline as vp
         with self.assertRaises(ValueError):
             vp.frame_budget("nope", 1.0, 24, 4)
+
+
+class ComponentDefaultsTests(unittest.TestCase):
+    """Values moved out of the code into resolve_components() must keep their old defaults and stay overridable."""
+
+    LEGACY_UNET = [
+        ("", "ltx-2.3-22b-dev-fp8.safetensors"),
+        ("ltx", "ltx-2.3-22b-dev-fp8.safetensors"),
+        ("bf16", "ltx-2.3-22b-dev.safetensors"),
+        ("LTX-BF16", "ltx-2.3-22b-dev.safetensors"),
+        ("custom.safetensors", "custom.safetensors"),
+        ("my-bf16.safetensors", "my-bf16.safetensors"),
+        ("sulphur", "sulphur_dev_model_fp8mixed.safetensors"),
+        ("sulfur", "sulphur_dev_model_fp8mixed.safetensors"),
+        ("sulphur-bf16", "sulphur_dev_bf16_model.safetensors"),
+        ("sulphur_x.safetensors", "sulphur_x.safetensors"),
+        ("sulphur_bf16.safetensors", "sulphur_bf16.safetensors"),
+    ]
+
+    def test_ltx_unet_aliases_resolve_as_before(self):
+        comps = LtxVideoGenerator.resolve_components("")
+        for given, expected in self.LEGACY_UNET:
+            with self.subTest(given=given):
+                self.assertEqual(LtxVideoGenerator.resolve_unet_name(given, comps), expected)
+
+    def test_ltx_unet_file_names_can_be_overridden(self):
+        comps = LtxVideoGenerator.resolve_components("", settings={"unet_fp8": "mine-fp8.safetensors"})
+        self.assertEqual(LtxVideoGenerator.resolve_unet_name("ltx", comps), "mine-fp8.safetensors")
+        self.assertEqual(LtxVideoGenerator.resolve_unet_name("bf16", comps), "ltx-2.3-22b-dev.safetensors")
+
+    def test_wan_defaults_are_unchanged(self):
+        comps = WanFastVideoGenerator.resolve_components("")
+        self.assertEqual(comps["shift"], 5.0)
+        self.assertEqual(comps["fast_lora_high"], "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors")
+        self.assertEqual(comps["fast_lora_low"], "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors")
+        self.assertEqual(comps["fast_lora_strength"], 1.0)
+
+    def test_wan_values_can_be_overridden(self):
+        comps = WanFastVideoGenerator.resolve_components(
+            "", settings={"shift": 8, "fast_lora_high": "h.safetensors", "fast_lora_strength": 0.5}
+        )
+        self.assertEqual(comps["shift"], 8)
+        self.assertEqual(comps["fast_lora_high"], "h.safetensors")
+        self.assertEqual(comps["fast_lora_strength"], 0.5)
 
 
 if __name__ == "__main__":

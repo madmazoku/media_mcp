@@ -13,6 +13,9 @@ Review fixes (code review of the whole project). Nothing in this release was exe
 ### Security
 - SSE server binds to `127.0.0.1` by default (new config keys `media_mcp_host`, `media_mcp_token`, `media_mcp_allowed_origins`; `--host=` flag). Optional bearer token, `Origin` allow-list (DNS-rebinding guard), `Content-Type: application/json` enforced (415), 10 MiB body cap, media file serving limited to the artifact directories and an extension allow-list.
 
+### Changed
+- Wan `shift`, the wan-fast distillation LoRA names/strength and the LTX model-file aliases (`unet_fp8`, `unet_bf16`, `unet_sulphur_fp8`, `unet_sulphur_bf16`) moved from inline literals into `resolve_components()`. Defaults are identical; each can be overridden through the video settings.
+
 ### Fixed
 - `POST /messages?session_id=<unknown>` answers 404 `Session not found` instead of silently handling the request statelessly.
 - `media_interrupt` reports `interrupted: false` (and says so) when nothing was running, instead of always claiming success.

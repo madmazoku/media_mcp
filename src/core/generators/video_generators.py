@@ -251,9 +251,14 @@ class BaseWanVideoGenerator(BaseVideoGenerator):
         comps = {
             "text_encoder": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
             "vae": "wan_2.1_vae.safetensors",
+            "shift": 5.0,
+            # wan-fast: 4-step Lightx2v distillation LoRAs, one per noise stage
+            "fast_lora_high": "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+            "fast_lora_low": "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+            "fast_lora_strength": 1.0,
         }
         if settings:
-            for k in ("text_encoder", "vae"):
+            for k in ("text_encoder", "vae", "shift", "fast_lora_high", "fast_lora_low", "fast_lora_strength"):
                 if k in settings and settings[k] is not None:
                     comps[k] = settings[k]
         return comps
@@ -404,17 +409,18 @@ class BaseWanVideoGenerator(BaseVideoGenerator):
                 high_source = [h_key, 0]
                 low_source = [l_key, 0]
 
+        shift = float(self.resolve_components(str(request.model or ""), settings=self.settings)["shift"])
         wf["sampling_high"] = {
             "inputs": {
                 "model": high_source,
-                "shift": 5.0
+                "shift": shift
             },
             "class_type": "ModelSamplingSD3"
         }
         wf["sampling_low"] = {
             "inputs": {
                 "model": low_source,
-                "shift": 5.0
+                "shift": shift
             },
             "class_type": "ModelSamplingSD3"
         }
@@ -820,19 +826,20 @@ class WanFastVideoGenerator(BaseWanVideoGenerator):
 
         log(f"Configuring Wan 2.2 FAST MODE: 4-steps distillation LoRA, CFG {actual_cfg}, {actual_steps} steps (split @ {split_step})")
 
+        wan_comps = self.resolve_components(str(request.model or ""), settings=self.settings)
         high_lora = {
             "inputs": {
                 "model": ["unet_high", 0],
-                "lora_name": "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
-                "strength_model": 1.0
+                "lora_name": wan_comps["fast_lora_high"],
+                "strength_model": float(wan_comps["fast_lora_strength"])
             },
             "class_type": "LoraLoaderModelOnly"
         }
         low_lora = {
             "inputs": {
                 "model": ["unet_low", 0],
-                "lora_name": "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
-                "strength_model": 1.0
+                "lora_name": wan_comps["fast_lora_low"],
+                "strength_model": float(wan_comps["fast_lora_strength"])
             },
             "class_type": "LoraLoaderModelOnly"
         }
@@ -959,6 +966,11 @@ class LtxVideoGenerator(BaseVideoGenerator):
             "img_compression": 33,
             "start_image_longer_edge": 1538,
             "passes": None,  # None = auto (single pass only for blocks that chain through latents)
+            # file names used when 'model' is a short alias instead of a *.safetensors file name
+            "unet_fp8": "ltx-2.3-22b-dev-fp8.safetensors",
+            "unet_bf16": "ltx-2.3-22b-dev.safetensors",
+            "unet_sulphur_fp8": "sulphur_dev_model_fp8mixed.safetensors",
+            "unet_sulphur_bf16": "sulphur_dev_bf16_model.safetensors",
         }
         if settings:
             # 'text_encoder_proj' was the pre-0.20 spelling; keep honouring it instead of silently ignoring it
@@ -972,6 +984,20 @@ class LtxVideoGenerator(BaseVideoGenerator):
     @classmethod
     def chains_through_latents(cls, settings: Optional[Dict[str, Any]] = None) -> bool:
         return cls.resolve_components("", settings=settings)["passes"] != 2
+
+    @staticmethod
+    def resolve_unet_name(model_setting: str, comps: Dict[str, Any]) -> str:
+        """A '*.safetensors' name is used as is; a short alias ('sulphur', 'bf16', ...) maps to the profile's file names."""
+        model_setting = str(model_setting or "").strip()
+        m_lower = model_setting.lower()
+        is_file = model_setting.endswith(".safetensors")
+        if "sulphur" in m_lower or "sulfur" in m_lower:
+            if is_file:
+                return model_setting
+            return comps["unet_sulphur_bf16"] if "bf16" in m_lower else comps["unet_sulphur_fp8"]
+        if is_file:
+            return model_setting
+        return comps["unet_bf16"] if "bf16" in m_lower else comps["unet_fp8"]
 
     @classmethod
     def matches_model(cls, header: Dict[str, Any], filename: str = "") -> bool:
@@ -1057,20 +1083,7 @@ class LtxVideoGenerator(BaseVideoGenerator):
         if not model_setting:
             return GenerationResult(success=False, error="Parameter 'model' is required for LTX video generation.")
 
-        m_lower = model_setting.lower()
-        if "sulphur" in m_lower or "sulfur" in m_lower:
-            if "bf16" in m_lower and not model_setting.endswith(".safetensors"):
-                unet_name = "sulphur_dev_bf16_model.safetensors"
-            elif not model_setting.endswith(".safetensors"):
-                unet_name = "sulphur_dev_model_fp8mixed.safetensors"
-            else:
-                unet_name = model_setting
-        elif model_setting.endswith(".safetensors"):
-            unet_name = model_setting
-        elif "bf16" in m_lower:
-            unet_name = "ltx-2.3-22b-dev.safetensors"
-        else:
-            unet_name = "ltx-2.3-22b-dev-fp8.safetensors"
+        unet_name = self.resolve_unet_name(model_setting, comps)
 
         if not has_prefix_latent and not (request.image_path and Path(str(request.image_path)).is_file()):
             return GenerationResult(success=False, error=f"No valid start image provided for LTX video generator: {request.image_path}")
