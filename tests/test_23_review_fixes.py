@@ -114,5 +114,121 @@ class ComponentDefaultsTests(unittest.TestCase):
         self.assertEqual(comps["fast_lora_strength"], 0.5)
 
 
+class CheckpointNameFallbackTests(unittest.TestCase):
+    def test_bare_1_5_in_a_name_is_not_sd15(self):
+        from core import lora_inspector as li
+        self.assertEqual(li.detect_checkpoint_architecture("ace_step_1.5_turbo_aio.safetensors", default="unknown"), "unknown")
+
+    def test_real_sd15_names_still_match(self):
+        from core import lora_inspector as li
+        for name in ("v1-5-pruned-emaonly.safetensors", "dreamshaper_sd15.safetensors", "model_sd_1_5.ckpt", "sd1.5-base.safetensors"):
+            with self.subTest(name=name):
+                self.assertEqual(li.detect_checkpoint_architecture(name, default="unknown"), "sd15")
+
+
+class VideoOutputBuilderTests(unittest.TestCase):
+    """Graph snapshot of the shared VFI / rescale / CreateVideo / SaveVideo tail."""
+
+    def _build(self, **kw):
+        gen = LtxVideoGenerator(name="ltx", settings={})
+        wf = {}
+        base = dict(width=832, height=448, fps=24, fps_mult=1, size_mult=1.0, final_fps=24, prefix_str="out")
+        base.update(kw)
+        gen._append_video_output(wf, ["vae_decode", 0], **base)
+        return wf
+
+    def test_plain_output_goes_straight_to_the_video_nodes(self):
+        wf = self._build()
+        self.assertEqual(list(wf), ["create_video", "save_video"])
+        self.assertEqual(wf["create_video"], {"inputs": {"images": ["vae_decode", 0], "fps": 24}, "class_type": "CreateVideo"})
+        self.assertEqual(wf["save_video"]["inputs"], {
+            "video": ["create_video", 0], "filename_prefix": "out", "format": "mp4", "codec": "h264"})
+
+    def test_interpolation_and_upscale_chain_in_order(self):
+        wf = self._build(fps_mult=2, size_mult=2.0, final_fps=48)
+        self.assertEqual(wf["vfi_core"]["inputs"]["frames"], ["vae_decode", 0])
+        self.assertEqual(wf["vfi_core"]["inputs"]["multiplier"], 2)
+        self.assertEqual(wf["scale_core"]["inputs"]["image"], ["vfi_core", 0])
+        self.assertEqual((wf["scale_core"]["inputs"]["width"], wf["scale_core"]["inputs"]["height"]), (1664, 896))
+        self.assertEqual(wf["create_video"]["inputs"], {"images": ["scale_core", 0], "fps": 48})
+
+    def test_downscale_only_when_allowed(self):
+        self.assertNotIn("scale_core", self._build(size_mult=0.5))
+        wf = self._build(size_mult=0.5, allow_downscale=True, snap=lambda w, h: (int(w), int(h)))
+        self.assertEqual((wf["scale_core"]["inputs"]["width"], wf["scale_core"]["inputs"]["height"]), (416, 224))
+
+
+class ImageRequestValidationTests(unittest.TestCase):
+    """generate_image keeps answering validation problems as structured errors after being split into helpers."""
+
+    def _err(self, params):
+        from core import image_engine
+        ok, path, _, meta = image_engine.generate_image(params)
+        self.assertFalse(ok)
+        self.assertIsNone(path)
+        return meta["error"]
+
+    def test_missing_arguments(self):
+        self.assertIn("'prompt'", self._err({"engine": "sdxl", "model": "m"}))
+        self.assertIn("'engine'", self._err({"prompt": "x", "model": "m"}))
+        self.assertIn("Unsupported image engine", self._err({"prompt": "x", "engine": "nope", "model": "m"}))
+        self.assertIn("'model'", self._err({"prompt": "x", "engine": "sdxl"}))
+
+    def test_fit_and_size_rules(self):
+        base = {"prompt": "x", "engine": "sdxl", "model": "m"}
+        self.assertIn("requires 'image_path'", self._err({**base, "fit": "crop"}))
+        self.assertIn("Invalid fit mode", self._err({**base, "fit": "stretch", "image_path": "a.png"}))
+        self.assertIn("both 'width' and 'height'", self._err({**base, "fit": "crop", "image_path": "a.png"}))
+        self.assertIn("cannot be combined", self._err({**base, "image_path": "a.png", "width": 512}))
+        self.assertIn("requires 'image_path'", self._err({**base, "mask_path": "m.png"}))
+
+    def test_missing_source_image(self):
+        err = self._err({"prompt": "x", "engine": "sdxl", "model": "m", "image_path": "definitely-missing-123.png"})
+        self.assertIn("not found on disk", err)
+
+
+class ComfyImageHelperTests(unittest.TestCase):
+    def setUp(self):
+        from core.generators.image_generators import BaseImageGenerator
+        self.base = BaseImageGenerator
+
+    def test_model_only_lora_chain_skips_disabled_entries(self):
+        wf = {}
+        model, clip = self.base._chain_loras(
+            wf, [{"name": "a.safetensors", "strength": 0.5}, {"name": "none"}, {"name": "b.safetensors"}],
+            ["1", 0], start_id=20,
+        )
+        self.assertEqual(sorted(wf), ["20", "21"])
+        self.assertEqual(wf["20"]["class_type"], "LoraLoaderModelOnly")
+        self.assertEqual(wf["20"]["inputs"]["model"], ["1", 0])
+        self.assertEqual(wf["21"]["inputs"]["model"], ["20", 0])
+        self.assertEqual((model, clip), (["21", 0], None))
+
+    def test_lora_chain_with_clip_patches_both(self):
+        wf = {}
+        model, clip = self.base._chain_loras(wf, [{"name": "a.safetensors", "strength": 0.4}], ["1", 0], start_id=20, clip=["1", 1])
+        self.assertEqual(wf["20"]["class_type"], "LoraLoader")
+        self.assertEqual(wf["20"]["inputs"]["clip"], ["1", 1])
+        self.assertEqual(wf["20"]["inputs"]["strength_clip"], 0.4)
+        self.assertEqual((model, clip), (["20", 0], ["20", 1]))
+
+    def test_no_loras_leaves_graph_and_references_alone(self):
+        wf = {}
+        self.assertEqual(self.base._chain_loras(wf, None, ["1", 0], start_id=20), (["1", 0], None))
+        self.assertEqual(wf, {})
+
+    def test_missing_input_file_is_a_failure_result(self):
+        from core.generators.image_generators import _GenerationFailure
+        with self.assertRaises(_GenerationFailure):
+            self.base._upload_input("definitely-missing.png", "run", "input", "Source image")
+
+    def test_result_metadata_modes(self):
+        from core.generators.base import ImageRequest
+        meta = self.base._result_metadata(ImageRequest(prompt="x"), {})
+        self.assertEqual(meta, {"mode": "txt2img"})
+        meta = self.base._result_metadata(ImageRequest(prompt="x", image_path="a.png", mask_path="m.png", denoise=0.5, fit="crop"), {})
+        self.assertEqual((meta["mode"], meta["denoise"], meta["mask_path"], meta["fit"]), ("inpaint", 0.5, "m.png", "crop"))
+
+
 if __name__ == "__main__":
     unittest.main()

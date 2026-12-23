@@ -125,6 +125,20 @@ class TestGenerateImageRobustness(unittest.TestCase):
         self.assertEqual(Path(out_path).parent.as_posix(), Path(config.OUTPUT_IMG_DIR).resolve().as_posix())
         self.assertNotIn("\\", out_path)
 
+    def test_passive_crop_write_failure_is_a_structured_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.png"
+            Image.new("RGB", (400, 300)).save(src)
+            blocker = Path(tmp) / "blocker"
+            blocker.write_text("x")  # a file where a directory is needed
+            ok, path, _, meta = image_engine.generate_image({
+                "engine": "flux2", "model": "m.safetensors", "image_path": str(src), "fit": "crop",
+                "width": 320, "height": 320, "custom_filename": str(blocker / "sub" / "out.png"),
+            })
+        self.assertFalse(ok)
+        self.assertIsNone(path)
+        self.assertIn("error", meta)
+
 
 if __name__ == "__main__":
     unittest.main()

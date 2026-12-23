@@ -14,9 +14,10 @@ import uuid
 import random
 import base64
 import datetime
+import functools
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .. import config
 from .. import comfy_client
@@ -120,6 +121,20 @@ def set_image_progress_callback(cb):
     _IMAGE_PROGRESS_CALLBACK = cb
 
 
+class _GenerationFailure(Exception):
+    """Raised by the shared ComfyUI helpers; `_reports_failures` turns it into GenerationResult(success=False)."""
+
+
+def _reports_failures(fn):
+    @functools.wraps(fn)
+    def wrapper(self, request):
+        try:
+            return fn(self, request)
+        except _GenerationFailure as ex:
+            return GenerationResult(success=False, error=str(ex))
+    return wrapper
+
+
 class BaseImageGenerator(BaseGenerator):
     """Abstract base class for image generators."""
 
@@ -141,6 +156,114 @@ class BaseImageGenerator(BaseGenerator):
             "kind": self.kind,
             "settings": dict(self.settings)
         }
+
+    # ---- shared ComfyUI graph helpers (Flux1, Flux2, SDXL-Comfy, Krea 2) ----
+
+    @staticmethod
+    def _new_run_prefix(request: ImageRequest) -> str:
+        return request.run_prefix or f"{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+
+    @staticmethod
+    def _chain_loras(
+        wf: Dict[str, Any],
+        loras: Optional[List[Dict[str, Any]]],
+        model: List[Any],
+        *,
+        start_id: int,
+        clip: Optional[List[Any]] = None,
+    ) -> Tuple[List[Any], Optional[List[Any]]]:
+        """Appends one LoRA loader per entry and returns the final (model, clip) references.
+
+        Without `clip` the model-only loader is used (Flux, Krea 2); with it the full LoraLoader (SDXL) patches both.
+        """
+        node_id = start_id
+        for lora_entry in loras or []:
+            l_name = str(lora_entry.get("name") or "").strip()
+            l_strength = get_lora_strength(lora_entry, 0.8)
+            if not l_name or l_name.lower() in ("none", "disabled", "false"):
+                continue
+            node_key = str(node_id)
+            inputs: Dict[str, Any] = {"lora_name": normalize_lora_name(l_name), "model": model, "strength_model": l_strength}
+            if clip is None:
+                wf[node_key] = {"class_type": "LoraLoaderModelOnly", "inputs": inputs}
+            else:
+                inputs.update({"clip": clip, "strength_clip": l_strength})
+                wf[node_key] = {"class_type": "LoraLoader", "inputs": inputs}
+                clip = [node_key, 1]
+            model = [node_key, 0]
+            node_id += 1
+        return model, clip
+
+    @staticmethod
+    def _upload_input(path: str, run_prefix: str, suffix: str, label: str) -> str:
+        """Uploads a source image / mask to ComfyUI and returns its input name."""
+        if not Path(path).is_file():
+            raise _GenerationFailure(f"{label} not found on disk: {path}")
+        try:
+            return comfy_client.upload_file_to_comfy(path, run_prefix=run_prefix, suffix=suffix)
+        except Exception as ex:
+            raise _GenerationFailure(f"Failed to upload {label.lower()} {path} to ComfyUI: {ex}")
+
+    @staticmethod
+    def _submit_and_save(
+        wf: Dict[str, Any],
+        request: ImageRequest,
+        run_prefix: str,
+        *,
+        timeout: int,
+        output_node: Optional[str] = None,
+    ) -> str:
+        """Queues the graph, waits, downloads the first output image and writes it; returns the final path.
+
+        `output_node` restricts the lookup to one SaveImage node; None takes the first image of any node.
+        """
+        ok, prompt_id = comfy_client.queue_prompt(wf)
+        if not ok:
+            raise _GenerationFailure(f"Failed to queue prompt: {prompt_id}")
+
+        cb = request.progress_callback or _IMAGE_PROGRESS_CALLBACK
+        ok, history = comfy_client.wait_for_prompt(prompt_id, timeout=timeout, progress_callback=cb)
+        if not ok:
+            raise _GenerationFailure(f"Execution error or timeout: {history}")
+
+        outputs = history.get("outputs", {})
+        if output_node is not None:
+            images_meta = list(outputs.get(output_node, {}).get("images", []))
+        else:
+            images_meta = []
+            for node_out in outputs.values():
+                if "images" in node_out:
+                    images_meta.extend(node_out["images"])
+        if not images_meta:
+            raise _GenerationFailure("ComfyUI completed but no output image returned")
+
+        first_img = images_meta[0]
+        raw_bytes = comfy_client.download_output_file(
+            filename=first_img.get("filename"),
+            subfolder=first_img.get("subfolder", ""),
+            file_type=first_img.get("type", "output")
+        )
+
+        p_save = Path(request.custom_filename or f"{run_prefix}-final.png")
+        out_dir = Path(config.OUTPUT_IMG_DIR) if config.OUTPUT_IMG_DIR else Path(config.get_temp_dir())
+        final_path = (p_save if p_save.is_absolute() else (out_dir / p_save)).resolve().as_posix()
+        Path(final_path).parent.mkdir(parents=True, exist_ok=True)
+        with open(final_path, "wb") as f:
+            f.write(raw_bytes)
+        return final_path
+
+    @staticmethod
+    def _result_metadata(request: ImageRequest, meta: Dict[str, Any]) -> Dict[str, Any]:
+        """Adds the mode and the img2img / inpaint / fit fields that every engine reports."""
+        meta["mode"] = "inpaint" if request.is_inpaint else ("img2img" if request.is_img2img else "txt2img")
+        if request.is_img2img:
+            meta["source_image_path"] = request.image_path
+            meta["denoise"] = float(request.denoise)
+        if request.is_inpaint:
+            meta["mask_path"] = request.mask_path
+        if request.fit:
+            meta["fit"] = request.fit
+        return meta
 
 
 class SdxlImageGenerator(BaseImageGenerator):
@@ -542,6 +665,7 @@ class Flux1ImageGenerator(BaseImageGenerator):
                 return True
         return False
 
+    @_reports_failures
     def generate(self, request: ImageRequest) -> GenerationResult:
         unet_name = str(request.model or self.settings.get("model") or self.settings.get("checkpoint") or "").strip()
         if not unet_name:
@@ -564,9 +688,7 @@ class Flux1ImageGenerator(BaseImageGenerator):
         steps = int(request.steps or self.settings.get("steps") or default_steps)
         guidance = float(request.guidance if request.guidance is not None else (self.settings.get("guidance") or default_guidance))
 
-        timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        req_hash = uuid.uuid4().hex[:6]
-        run_prefix = request.run_prefix or f"{timestamp}-{req_hash}"
+        run_prefix = self._new_run_prefix(request)
         full_prompt = request.prompt.strip()
 
         wf: Dict[str, Any] = {
@@ -582,47 +704,16 @@ class Flux1ImageGenerator(BaseImageGenerator):
 
         # Dynamic LoRA chaining
         sampler_model = ["1", 0]
-        if request.loras:
-            lora_node_id = 20
-            for lora_entry in request.loras:
-                l_name = str(lora_entry.get("name") or "").strip()
-                l_strength = get_lora_strength(lora_entry, 0.8)
-                if l_name and l_name.lower() not in ("none", "disabled", "false", ""):
-                    lora_fn = normalize_lora_name(l_name)
-                    node_key = str(lora_node_id)
-                    wf[node_key] = {
-                        "class_type": "LoraLoaderModelOnly",
-                        "inputs": {"lora_name": lora_fn, "model": sampler_model, "strength_model": l_strength}
-                    }
-                    sampler_model = [node_key, 0]
-                    lora_node_id += 1
+        sampler_model, _ = self._chain_loras(wf, request.loras, sampler_model, start_id=20)
 
         if request.is_img2img:
-            if not Path(request.image_path).is_file():
-                return GenerationResult(success=False, error=f"Source image not found on disk: {request.image_path}")
-            try:
-                comfy_input_fn = comfy_client.upload_file_to_comfy(
-                    request.image_path,
-                    run_prefix=run_prefix,
-                    suffix="input"
-                )
-            except Exception as ex:
-                return GenerationResult(success=False, error=f"Failed to prepare input image for ComfyUI: {ex}")
+            comfy_input_fn = self._upload_input(request.image_path, run_prefix, "input", "Source image")
             wf["6"] = {"class_type": "LoadImage", "inputs": {"image": comfy_input_fn}}
             wf["10"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["6", 0], "vae": ["3", 0]}}
             latent_source = ["10", 0]
             denoise_val = float(request.denoise)
             if request.is_inpaint and request.mask_path:
-                if not Path(request.mask_path).is_file():
-                    return GenerationResult(success=False, error=f"Mask image not found on disk: {request.mask_path}")
-                try:
-                    comfy_mask_fn = comfy_client.upload_file_to_comfy(
-                        request.mask_path,
-                        run_prefix=run_prefix,
-                        suffix="mask"
-                    )
-                except Exception as ex:
-                    return GenerationResult(success=False, error=f"Failed to prepare input mask for ComfyUI: {ex}")
+                comfy_mask_fn = self._upload_input(request.mask_path, run_prefix, "mask", "Mask image")
                 wf["12"] = {"class_type": "LoadImageMask", "inputs": {"image": comfy_mask_fn, "channel": "red"}}
                 wf["13"] = {
                     "class_type": "SetLatentNoiseMask",
@@ -643,43 +734,10 @@ class Flux1ImageGenerator(BaseImageGenerator):
         }
 
         log(f"Queuing FLUX.1 Dev image generation: '{full_prompt[:60]}...' ({width}x{height})")
-        ok, prompt_id = comfy_client.queue_prompt(wf)
-        if not ok:
-            return GenerationResult(success=False, error=prompt_id)
-
-        cb = request.progress_callback or _IMAGE_PROGRESS_CALLBACK
-        ok, history = comfy_client.wait_for_prompt(prompt_id, timeout=300, progress_callback=cb)
-        if not ok:
-            return GenerationResult(success=False, error=str(history))
-
-        outputs = history.get("outputs", {})
-        images_meta = []
-        for node_out in outputs.values():
-            if "images" in node_out:
-                images_meta.extend(node_out["images"])
-
-        if not images_meta:
-            return GenerationResult(success=False, error="No output images produced by ComfyUI")
-
-        first_img = images_meta[0]
-        raw_bytes = comfy_client.download_output_file(
-            filename=first_img.get("filename"),
-            subfolder=first_img.get("subfolder", ""),
-            file_type=first_img.get("type", "output")
-        )
-
-        save_filename = request.custom_filename or f"{run_prefix}-final.png"
-        p_save = Path(save_filename)
-        out_dir = Path(config.OUTPUT_IMG_DIR) if config.OUTPUT_IMG_DIR else Path(config.get_temp_dir())
-        final_path = (p_save if p_save.is_absolute() else (out_dir / p_save)).resolve().as_posix()
-
-        Path(final_path).parent.mkdir(parents=True, exist_ok=True)
-        with open(final_path, "wb") as f:
-            f.write(raw_bytes)
+        final_path = self._submit_and_save(wf, request, run_prefix, timeout=300, output_node=None)
 
         meta = {
             "engine": "flux1",
-            "mode": "inpaint" if request.is_inpaint else ("img2img" if request.is_img2img else "txt2img"),
             "model": unet_name,
             "width": width,
             "height": height,
@@ -689,13 +747,7 @@ class Flux1ImageGenerator(BaseImageGenerator):
             "sampler": request.sampler or "euler",
             "loras": request.loras or []
         }
-        if request.is_img2img:
-            meta["source_image_path"] = request.image_path
-            meta["denoise"] = float(request.denoise)
-        if request.is_inpaint:
-            meta["mask_path"] = request.mask_path
-        if request.fit:
-            meta["fit"] = request.fit
+        self._result_metadata(request, meta)
 
         return GenerationResult(success=True, image_path=final_path, file_path=final_path, metadata=meta)
 
@@ -909,6 +961,7 @@ class Flux2ImageGenerator(BaseImageGenerator):
 
         return _FLUX2_NAME_RGX.search(fn_lower) is not None or _has_f_tag(fn_lower, 2)
 
+    @_reports_failures
     def generate(self, request: ImageRequest) -> GenerationResult:
         unet_name = str(request.model or self.settings.get("model") or self.settings.get("checkpoint") or "").strip()
         if not unet_name:
@@ -931,9 +984,7 @@ class Flux2ImageGenerator(BaseImageGenerator):
         steps = int(request.steps or self.settings.get("steps") or default_steps)
         guidance = float(request.guidance if request.guidance is not None else (self.settings.get("guidance") or default_guidance))
 
-        timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        req_hash = uuid.uuid4().hex[:6]
-        run_prefix = request.run_prefix or f"{timestamp}-{req_hash}"
+        run_prefix = self._new_run_prefix(request)
         full_prompt = request.prompt.strip()
 
         wf: Dict[str, Any] = {
@@ -951,20 +1002,7 @@ class Flux2ImageGenerator(BaseImageGenerator):
         }
 
         guider_model = ["1001", 0]
-        if request.loras:
-            lora_node_id = 1030
-            for lora_entry in request.loras:
-                l_name = str(lora_entry.get("name") or "").strip()
-                l_strength = get_lora_strength(lora_entry, 0.8)
-                if l_name and l_name.lower() not in ("none", "disabled", "false", ""):
-                    lora_fn = normalize_lora_name(l_name)
-                    node_key = str(lora_node_id)
-                    wf[node_key] = {
-                        "class_type": "LoraLoaderModelOnly",
-                        "inputs": {"lora_name": lora_fn, "model": guider_model, "strength_model": l_strength}
-                    }
-                    guider_model = [node_key, 0]
-                    lora_node_id += 1
+        guider_model, _ = self._chain_loras(wf, request.loras, guider_model, start_id=1030)
 
         if use_cfg_guider:
             wf["1005"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": ["1002", 0], "text": ""}}
@@ -978,16 +1016,7 @@ class Flux2ImageGenerator(BaseImageGenerator):
 
 
         if request.is_img2img:
-            if not Path(request.image_path).is_file():
-                return GenerationResult(success=False, error=f"Source image not found on disk: {request.image_path}")
-            try:
-                comfy_input_fn = comfy_client.upload_file_to_comfy(
-                    request.image_path,
-                    run_prefix=run_prefix,
-                    suffix="input"
-                )
-            except Exception as ex:
-                return GenerationResult(success=False, error=f"Failed to prepare input image for ComfyUI: {ex}")
+            comfy_input_fn = self._upload_input(request.image_path, run_prefix, "input", "Source image")
             wf["1007"] = {"class_type": "LoadImage", "inputs": {"image": comfy_input_fn}}
             wf["1008"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["1007", 0], "vae": ["1010", 0]}}
             latent_source = ["1008", 0]
@@ -1000,16 +1029,7 @@ class Flux2ImageGenerator(BaseImageGenerator):
             }
             sigmas_source = ["1026", 1]
             if request.is_inpaint and request.mask_path:
-                if not Path(request.mask_path).is_file():
-                    return GenerationResult(success=False, error=f"Mask image not found on disk: {request.mask_path}")
-                try:
-                    comfy_mask_fn = comfy_client.upload_file_to_comfy(
-                        request.mask_path,
-                        run_prefix=run_prefix,
-                        suffix="mask"
-                    )
-                except Exception as ex:
-                    return GenerationResult(success=False, error=f"Failed to prepare input mask for ComfyUI: {ex}")
+                comfy_mask_fn = self._upload_input(request.mask_path, run_prefix, "mask", "Mask image")
                 wf["1012"] = {"class_type": "LoadImageMask", "inputs": {"image": comfy_mask_fn, "channel": "red"}}
                 wf["1013"] = {
                     "class_type": "SetLatentNoiseMask",
@@ -1029,43 +1049,10 @@ class Flux2ImageGenerator(BaseImageGenerator):
         }
 
         log(f"Queuing FLUX.2 Klein image generation: '{full_prompt[:60]}...' ({width}x{height})")
-        ok, prompt_id = comfy_client.queue_prompt(wf)
-        if not ok:
-            return GenerationResult(success=False, error=prompt_id)
-
-        cb = request.progress_callback or _IMAGE_PROGRESS_CALLBACK
-        ok, history = comfy_client.wait_for_prompt(prompt_id, timeout=300, progress_callback=cb)
-        if not ok:
-            return GenerationResult(success=False, error=str(history))
-
-        outputs = history.get("outputs", {})
-        images_meta = []
-        for node_out in outputs.values():
-            if "images" in node_out:
-                images_meta.extend(node_out["images"])
-
-        if not images_meta:
-            return GenerationResult(success=False, error="No output images produced by ComfyUI")
-
-        first_img = images_meta[0]
-        raw_bytes = comfy_client.download_output_file(
-            filename=first_img.get("filename"),
-            subfolder=first_img.get("subfolder", ""),
-            file_type=first_img.get("type", "output")
-        )
-
-        save_filename = request.custom_filename or f"{run_prefix}-final.png"
-        p_save = Path(save_filename)
-        out_dir = Path(config.OUTPUT_IMG_DIR) if config.OUTPUT_IMG_DIR else Path(config.get_temp_dir())
-        final_path = (p_save if p_save.is_absolute() else (out_dir / p_save)).resolve().as_posix()
-
-        Path(final_path).parent.mkdir(parents=True, exist_ok=True)
-        with open(final_path, "wb") as f:
-            f.write(raw_bytes)
+        final_path = self._submit_and_save(wf, request, run_prefix, timeout=300, output_node=None)
 
         meta = {
             "engine": "flux2",
-            "mode": "inpaint" if request.is_inpaint else ("img2img" if request.is_img2img else "txt2img"),
             "model": unet_name,
             "width": width,
             "height": height,
@@ -1074,13 +1061,7 @@ class Flux2ImageGenerator(BaseImageGenerator):
             "guidance": guidance,
             "sampler": request.sampler or "euler"
         }
-        if request.is_img2img:
-            meta["source_image_path"] = request.image_path
-            meta["denoise"] = float(request.denoise)
-        if request.is_inpaint:
-            meta["mask_path"] = request.mask_path
-        if request.fit:
-            meta["fit"] = request.fit
+        self._result_metadata(request, meta)
 
         return GenerationResult(success=True, image_path=final_path, file_path=final_path, metadata=meta)
 class SdxlComfyImageGenerator(BaseImageGenerator):
@@ -1181,6 +1162,7 @@ class SdxlComfyImageGenerator(BaseImageGenerator):
                 return True
         return False
 
+    @_reports_failures
     def generate(self, request: ImageRequest) -> GenerationResult:
         ckpt_name = str(request.model or self.settings.get("model") or self.settings.get("checkpoint") or "").strip()
         if not ckpt_name:
@@ -1213,9 +1195,7 @@ class SdxlComfyImageGenerator(BaseImageGenerator):
         if sampler_name in sampler_map:
             sampler_name = sampler_map[sampler_name]
 
-        timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        req_hash = uuid.uuid4().hex[:6]
-        run_prefix = request.run_prefix or f"{timestamp}-{req_hash}"
+        run_prefix = self._new_run_prefix(request)
         full_prompt = request.prompt.strip()
         neg_prompt = (request.negative_prompt or self.settings.get("negative_prompt") or "").strip()
 
@@ -1233,26 +1213,7 @@ class SdxlComfyImageGenerator(BaseImageGenerator):
 
         # Dynamic LoRA chaining (strictly in ComfyUI models/loras)
         if request.loras:
-            lora_node_id = 20
-            for lora_entry in request.loras:
-                l_name = str(lora_entry.get("name") or "").strip()
-                l_strength = get_lora_strength(lora_entry, 0.8)
-                if l_name and l_name.lower() not in ("none", "disabled", "false", ""):
-                    lora_fn = normalize_lora_name(l_name)
-                    node_key = str(lora_node_id)
-                    wf[node_key] = {
-                        "class_type": "LoraLoader",
-                        "inputs": {
-                            "lora_name": lora_fn,
-                            "model": cur_model,
-                            "clip": cur_clip,
-                            "strength_model": l_strength,
-                            "strength_clip": l_strength
-                        }
-                    }
-                    cur_model = [node_key, 0]
-                    cur_clip = [node_key, 1]
-                    lora_node_id += 1
+            cur_model, cur_clip = self._chain_loras(wf, request.loras, cur_model, start_id=20, clip=cur_clip)
 
             # Connect text encoders to the final LoRA-patched CLIP
             wf["2"]["inputs"]["clip"] = cur_clip
@@ -1262,32 +1223,14 @@ class SdxlComfyImageGenerator(BaseImageGenerator):
         latent_input = ["6", 0]
 
         if request.is_img2img:
-            if not Path(request.image_path).is_file():
-                return GenerationResult(success=False, error=f"Source image not found: {request.image_path}")
-            try:
-                uploaded_name = comfy_client.upload_file_to_comfy(
-                    request.image_path,
-                    run_prefix=run_prefix,
-                    suffix="input"
-                )
-            except Exception as ex:
-                return GenerationResult(success=False, error=f"Failed to upload image {request.image_path} to ComfyUI: {ex}")
+            uploaded_name = self._upload_input(request.image_path, run_prefix, "input", "Source image")
             wf["10"] = {"class_type": "LoadImage", "inputs": {"image": uploaded_name}}
             wf["11"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["10", 0], "vae": ["1", 2]}}
             latent_input = ["11", 0]
             denoise = float(request.denoise if request.denoise is not None else 0.65)
 
             if request.is_inpaint:
-                if not Path(request.mask_path).is_file():
-                    return GenerationResult(success=False, error=f"Mask image not found: {request.mask_path}")
-                try:
-                    uploaded_mask = comfy_client.upload_file_to_comfy(
-                        request.mask_path,
-                        run_prefix=run_prefix,
-                        suffix="mask"
-                    )
-                except Exception as ex:
-                    return GenerationResult(success=False, error=f"Failed to upload mask {request.mask_path} to ComfyUI: {ex}")
+                uploaded_mask = self._upload_input(request.mask_path, run_prefix, "mask", "Mask image")
                 wf["12"] = {"class_type": "LoadImageMask", "inputs": {"image": uploaded_mask, "channel": "red"}}
                 wf["14"] = {"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["11", 0], "mask": ["12", 0]}}
                 latent_input = ["14", 0]
@@ -1312,41 +1255,11 @@ class SdxlComfyImageGenerator(BaseImageGenerator):
         }
 
         log(f"Submitting SDXL ComfyUI workflow (prefix={run_prefix}, model={ckpt_name}, {width}x{height}, steps={steps}, cfg={cfg})...")
-        ok, prompt_id = comfy_client.queue_prompt(wf)
-        if not ok:
-            return GenerationResult(success=False, error=f"Failed to queue prompt: {prompt_id}")
-
-        cb = request.progress_callback or _IMAGE_PROGRESS_CALLBACK
-        ok, history = comfy_client.wait_for_prompt(prompt_id, timeout=600, progress_callback=cb)
-        if not ok:
-            return GenerationResult(success=False, error=f"Execution error or timeout: {history}")
-
-        outputs = history.get("outputs", {})
-        save_img_out = outputs.get("9", {})
-        images = save_img_out.get("images", [])
-        if not images:
-            return GenerationResult(success=False, error="ComfyUI completed but no output image returned")
-
-        first_img = images[0]
-        raw_bytes = comfy_client.download_output_file(
-            filename=first_img["filename"],
-            subfolder=first_img.get("subfolder", ""),
-            file_type=first_img.get("type", "output")
-        )
-
-        save_filename = request.custom_filename or f"{run_prefix}-final.png"
-        p_save = Path(save_filename)
-        out_dir = Path(config.OUTPUT_IMG_DIR) if config.OUTPUT_IMG_DIR else Path(config.get_temp_dir())
-        final_path = (p_save if p_save.is_absolute() else (out_dir / p_save)).resolve().as_posix()
-
-        Path(final_path).parent.mkdir(parents=True, exist_ok=True)
-        with open(final_path, "wb") as f:
-            f.write(raw_bytes)
+        final_path = self._submit_and_save(wf, request, run_prefix, timeout=600, output_node="9")
 
         meta = {
             "engine": "sdxl-comfy",
             "service": "comfyui",
-            "mode": "inpaint" if request.is_inpaint else ("img2img" if request.is_img2img else "txt2img"),
             "model": ckpt_name,
             "width": width,
             "height": height,
@@ -1356,13 +1269,7 @@ class SdxlComfyImageGenerator(BaseImageGenerator):
             "sampler": sampler_name,
             "scheduler": scheduler
         }
-        if request.is_img2img:
-            meta["source_image_path"] = request.image_path
-            meta["denoise"] = float(request.denoise)
-        if request.is_inpaint:
-            meta["mask_path"] = request.mask_path
-        if request.fit:
-            meta["fit"] = request.fit
+        self._result_metadata(request, meta)
 
         return GenerationResult(success=True, image_path=final_path, file_path=final_path, metadata=meta)
 
@@ -1507,6 +1414,7 @@ class Krea2ImageGenerator(BaseImageGenerator):
                         return True
         return False
 
+    @_reports_failures
     def generate(self, request: ImageRequest) -> GenerationResult:
         unet_name = str(request.model or self.settings.get("model") or self.settings.get("checkpoint") or "").strip()
         if not unet_name:
@@ -1537,9 +1445,7 @@ class Krea2ImageGenerator(BaseImageGenerator):
         sampler_name = str(request.sampler or self.settings.get("sampler") or comps.get("sampler", "euler")).strip().lower()
         scheduler = str(self.settings.get("scheduler") or comps.get("scheduler", "simple")).strip().lower()
 
-        timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        req_hash = uuid.uuid4().hex[:6]
-        run_prefix = request.run_prefix or f"{timestamp}-{req_hash}"
+        run_prefix = self._new_run_prefix(request)
         full_prompt = request.prompt.strip()
         neg_prompt = (request.negative_prompt or self.settings.get("negative_prompt") or "").strip()
 
@@ -1560,24 +1466,7 @@ class Krea2ImageGenerator(BaseImageGenerator):
 
         # Dynamic LoRA chaining via LoraLoaderModelOnly
         cur_model = ["1", 0]
-        if request.loras:
-            lora_node_id = 20
-            for lora_entry in request.loras:
-                l_name = str(lora_entry.get("name") or "").strip()
-                l_strength = get_lora_strength(lora_entry, 0.8)
-                if l_name and l_name.lower() not in ("none", "disabled", "false", ""):
-                    lora_fn = normalize_lora_name(l_name)
-                    node_key = str(lora_node_id)
-                    wf[node_key] = {
-                        "class_type": "LoraLoaderModelOnly",
-                        "inputs": {
-                            "lora_name": lora_fn,
-                            "model": cur_model,
-                            "strength_model": l_strength
-                        }
-                    }
-                    cur_model = [node_key, 0]
-                    lora_node_id += 1
+        cur_model, _ = self._chain_loras(wf, request.loras, cur_model, start_id=20)
 
         # Resolution-aware flow-matching shift
         wf["6"] = {
@@ -1593,32 +1482,14 @@ class Krea2ImageGenerator(BaseImageGenerator):
 
         denoise = 1.0
         if request.is_img2img:
-            if not Path(request.image_path).is_file():
-                return GenerationResult(success=False, error=f"Source image not found: {request.image_path}")
-            try:
-                uploaded_name = comfy_client.upload_file_to_comfy(
-                    request.image_path,
-                    run_prefix=run_prefix,
-                    suffix="input"
-                )
-            except Exception as ex:
-                return GenerationResult(success=False, error=f"Failed to upload image {request.image_path} to ComfyUI: {ex}")
+            uploaded_name = self._upload_input(request.image_path, run_prefix, "input", "Source image")
             wf["10"] = {"class_type": "LoadImage", "inputs": {"image": uploaded_name}}
             wf["11"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["10", 0], "vae": ["3", 0]}}
             latent_input = ["11", 0]
             denoise = float(request.denoise if request.denoise is not None else 0.65)
 
             if request.is_inpaint:
-                if not Path(request.mask_path).is_file():
-                    return GenerationResult(success=False, error=f"Mask image not found: {request.mask_path}")
-                try:
-                    uploaded_mask = comfy_client.upload_file_to_comfy(
-                        request.mask_path,
-                        run_prefix=run_prefix,
-                        suffix="mask"
-                    )
-                except Exception as ex:
-                    return GenerationResult(success=False, error=f"Failed to upload mask {request.mask_path} to ComfyUI: {ex}")
+                uploaded_mask = self._upload_input(request.mask_path, run_prefix, "mask", "Mask image")
                 wf["12"] = {"class_type": "LoadImageMask", "inputs": {"image": uploaded_mask, "channel": "red"}}
                 wf["14"] = {"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["11", 0], "mask": ["12", 0]}}
                 latent_input = ["14", 0]
@@ -1643,41 +1514,12 @@ class Krea2ImageGenerator(BaseImageGenerator):
         }
 
         log(f"Submitting Krea 2 workflow (prefix={run_prefix}, profile={comps.get('name', 'turbo')}, model={unet_name}, {width}x{height}, steps={steps}, cfg={cfg})...")
-        ok, prompt_id = comfy_client.queue_prompt(wf)
-        if not ok:
-            return GenerationResult(success=False, error=f"Failed to queue prompt: {prompt_id}")
-
-        cb = request.progress_callback or _IMAGE_PROGRESS_CALLBACK
-        ok, history = comfy_client.wait_for_prompt(prompt_id, timeout=600, progress_callback=cb)
-        if not ok:
-            return GenerationResult(success=False, error=f"Execution error or timeout: {history}")
-
-        outputs = history.get("outputs", {})
-        images = outputs.get("9", {}).get("images", [])
-        if not images:
-            return GenerationResult(success=False, error="ComfyUI completed but no output image returned")
-
-        first_img = images[0]
-        raw_bytes = comfy_client.download_output_file(
-            filename=first_img["filename"],
-            subfolder=first_img.get("subfolder", ""),
-            file_type=first_img.get("type", "output")
-        )
-
-        save_filename = request.custom_filename or f"{run_prefix}-final.png"
-        p_save = Path(save_filename)
-        out_dir = Path(config.OUTPUT_IMG_DIR) if config.OUTPUT_IMG_DIR else Path(config.get_temp_dir())
-        final_path = (p_save if p_save.is_absolute() else (out_dir / p_save)).resolve().as_posix()
-
-        Path(final_path).parent.mkdir(parents=True, exist_ok=True)
-        with open(final_path, "wb") as f:
-            f.write(raw_bytes)
+        final_path = self._submit_and_save(wf, request, run_prefix, timeout=600, output_node="9")
 
         meta = {
             "engine": "krea2",
             "service": "comfyui",
             "profile": comps.get("name", "turbo"),
-            "mode": "inpaint" if request.is_inpaint else ("img2img" if request.is_img2img else "txt2img"),
             "model": unet_name,
             "width": width,
             "height": height,
@@ -1687,12 +1529,6 @@ class Krea2ImageGenerator(BaseImageGenerator):
             "sampler": sampler_name,
             "scheduler": scheduler
         }
-        if request.is_img2img:
-            meta["source_image_path"] = request.image_path
-            meta["denoise"] = float(request.denoise)
-        if request.is_inpaint:
-            meta["mask_path"] = request.mask_path
-        if request.fit:
-            meta["fit"] = request.fit
+        self._result_metadata(request, meta)
 
         return GenerationResult(success=True, image_path=final_path, file_path=final_path, metadata=meta)

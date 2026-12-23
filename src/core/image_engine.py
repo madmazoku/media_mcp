@@ -178,34 +178,250 @@ def _pad_image_edge(scaled_im: Any, width: int, height: int, offset_x: int, offs
     return canvas
 
 
+class _ImageRequestError(Exception):
+    """A request problem that is reported to the caller as {'error': ...} instead of being raised."""
+
+
+def _find_on_disk(raw_path: str) -> Optional[Path]:
+    """Resolves a user-supplied path: as given, then relative to cwd, the images dir and the workflows dir."""
+    p = Path(raw_path)
+    if p.is_file():
+        return p
+    for parent_cand in [Path.cwd(), _images_dir(), Path(config.WORKFLOWS_DIR or ".")]:
+        cand = parent_cand / raw_path
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _resolve_target_size(params: Dict[str, Any], fit_mode: Any) -> Tuple[int, int]:
+    """Validates the fit/width/height/image_path combination and returns the requested (width, height) on the 16px grid."""
+    if fit_mode:
+        if not params.get("image_path"):
+            raise _ImageRequestError("Parameter 'fit' requires 'image_path' to be provided.")
+        if fit_mode not in ("crop", "outpaint"):
+            raise _ImageRequestError(f"Invalid fit mode '{fit_mode}'. Allowed values: 'crop', 'outpaint'.")
+        if not (params.get("width") and params.get("height")):
+            raise _ImageRequestError("Parameter 'fit' requires both 'width' and 'height' to be explicitly specified.")
+        return snap_to_16(int(params["width"])), snap_to_16(int(params["height"]))
+    if params.get("image_path") and (params.get("width") or params.get("height")):
+        raise _ImageRequestError(
+            "Manual 'width' and 'height' cannot be combined with 'image_path' unless 'fit' is specified ('crop' or 'outpaint')."
+        )
+    return snap_to_16(int(_opt(params, "width", 1024))), snap_to_16(int(_opt(params, "height", 1024)))
+
+
+def _resolve_run_naming(params: Dict[str, Any]) -> Tuple[str, str]:
+    """Returns (run_prefix, output file name): an explicit prefix, else derived from custom_filename, else timestamp+random."""
+    run_prefix = str(params.get("run_prefix") or "").strip()
+    custom_fn = params.get("custom_filename")
+    if not run_prefix:
+        if custom_fn:
+            stem = Path(custom_fn).stem
+            for suffix in ("-final", "-poster", "-anchor"):
+                if stem.endswith(suffix):
+                    stem = stem[:-len(suffix)]
+                    break
+            run_prefix = stem
+        else:
+            run_prefix = f"{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    return run_prefix, custom_fn or f"{run_prefix}-final.png"
+
+
+def _load_user_mask(source_path: str, raw_mask: str) -> Tuple[str, Any]:
+    """Finds the inpainting mask, checks that its aspect ratio matches the source (<= 1%) and returns (path, L-mode image)."""
+    from PIL import Image
+
+    p_mask = _find_on_disk(raw_mask)
+    if p_mask is None:
+        raise _ImageRequestError(f"Inpainting mask file not found on disk: {raw_mask}")
+    mask_path = p_mask.resolve().as_posix()
+    try:
+        with Image.open(source_path) as s_im, Image.open(mask_path) as m_im:
+            s_w, s_h = s_im.size
+            m_w, m_h = m_im.size
+            ar_src = s_w / max(1, s_h)
+            ar_mask = m_w / max(1, m_h)
+            diff_pct = abs(ar_mask - ar_src) / ar_src
+            if diff_pct > 0.01:
+                raise _ImageRequestError(
+                    f"Aspect ratio mismatch between source image ({s_w}x{s_h}, AR {ar_src:.2f}) "
+                    f"and inpainting mask ({m_w}x{m_h}, AR {ar_mask:.2f}, difference {diff_pct * 100:.1f}% > 1.0%). "
+                    f"Mask aspect ratio must match source image aspect ratio."
+                )
+            if m_im.mode in ("RGBA", "LA"):
+                alpha = m_im.split()[-1]
+                extrema = alpha.getextrema()
+                return mask_path, (alpha if extrema[0] != extrema[1] else m_im.convert("L"))
+            return mask_path, m_im.convert("L")
+    except _ImageRequestError:
+        raise
+    except Exception as ex:
+        raise _ImageRequestError(f"Failed to validate inpainting mask: {ex}")
+
+
+def _write_spec(run_prefix: str, spec: Dict[str, Any], fallback_dir: Path) -> str:
+    """Writes <run_prefix>-spec.json to the workflows dir (or fallback_dir) and returns its path; a write failure only warns."""
+    workflows_dir = Path(config.WORKFLOWS_DIR) if config.WORKFLOWS_DIR and Path(config.WORKFLOWS_DIR).is_dir() else fallback_dir
+    spec_path = (workflows_dir / f"{run_prefix}-spec.json").resolve().as_posix()
+    try:
+        with open(spec_path, "w", encoding="utf-8") as f:
+            json.dump(spec, f, indent=2, ensure_ascii=False)
+        log(f"Saved resolved image specification: {spec_path}")
+    except Exception as ex:
+        log(f"Warning: Failed to save image spec to {spec_path}: {ex}")
+    return spec_path
+
+
+def _prepare_source_image(
+    params: Dict[str, Any], fit_mode: Any, engine_name: str, run_prefix: str,
+    target_w: int, target_h: int, prompt: str, source_path: str, user_mask_l: Any,
+) -> Dict[str, Any]:
+    """Normalises the img2img source (and mask) to the engine's native size according to `fit`.
+
+    Returns a dict: source_path, mask_path, native (w, h), target (w, h) and, for a passive crop, `passive_image` (the
+    cropped PIL image that has to be saved without any diffusion).
+    """
+    from PIL import Image
+
+    out: Dict[str, Any] = {"source_path": source_path, "mask_path": None, "passive_image": None}
+    temp_dir = get_temp_dir()
+    try:
+        with Image.open(source_path) as src_im:
+            cur_w, cur_h = src_im.size
+            if not fit_mode:
+                # Without fit, target resolution is the optimal ~1MP native bucket for the source aspect ratio
+                native_w, native_h = calculate_native_dimensions((cur_w, cur_h), engine=engine_name)
+                target_w, target_h = native_w, native_h
+            else:
+                native_w, native_h = calculate_native_dimensions((target_w, target_h), engine=engine_name)
+
+            if fit_mode == "crop":
+                scale = max(native_w / cur_w, native_h / cur_h)
+                new_w = max(1, round(cur_w * scale))
+                new_h = max(1, round(cur_h * scale))
+                scaled_im = src_im.convert("RGB").resize((new_w, new_h), Image.Resampling.LANCZOS)
+                left = (new_w - native_w) // 2
+                top = (new_h - native_h) // 2
+                cropped_im = scaled_im.crop((left, top, left + native_w, top + native_h))
+
+                norm_path = temp_dir / f"{run_prefix}-crop.png"
+                cropped_im.save(norm_path, format="PNG")
+                out["source_path"] = norm_path.resolve().as_posix()
+                log(f"Cropped img2img source with fit='crop' from {cur_w}x{cur_h} to native {native_w}x{native_h}: {out['source_path']}")
+
+                if user_mask_l is not None:
+                    scaled_mask = user_mask_l.resize((new_w, new_h), Image.Resampling.BILINEAR)
+                    cropped_mask = scaled_mask.crop((left, top, left + native_w, top + native_h))
+                    norm_mask_path = temp_dir / f"{run_prefix}-crop-mask.png"
+                    cropped_mask.save(norm_mask_path, format="PNG")
+                    out["mask_path"] = norm_mask_path.resolve().as_posix()
+                    log(f"Cropped inpainting mask with fit='crop' to native {native_w}x{native_h}: {out['mask_path']}")
+
+                # Passive crop adaptation: no prompt, no mask and no explicit denoise -> crop to the target
+                # resolution without a destructive empty-prompt diffusion pass
+                if not prompt and user_mask_l is None and "denoise" not in params:
+                    out["passive_image"] = cropped_im.copy()
+
+            elif fit_mode == "outpaint":
+                scale = min(native_w / cur_w, native_h / cur_h)
+                new_w = max(1, round(cur_w * scale))
+                new_h = max(1, round(cur_h * scale))
+                scaled_im = src_im.convert("RGB").resize((new_w, new_h), Image.Resampling.LANCZOS)
+                offset_x = (native_w - new_w) // 2
+                offset_y = (native_h - new_h) // 2
+
+                padded_im = _pad_image_edge(scaled_im, native_w, native_h, offset_x, offset_y)
+                norm_path = temp_dir / f"{run_prefix}-outpaint.png"
+                padded_im.save(norm_path, format="PNG")
+                out["source_path"] = norm_path.resolve().as_posix()
+                log(f"Padded img2img source with fit='outpaint' from {cur_w}x{cur_h} to native {native_w}x{native_h}: {out['source_path']}")
+
+                feathered_mask = _make_Mask_for_outpaint(native_w, native_h, new_w, new_h, offset_x, offset_y, user_mask_l)
+                norm_mask_path = temp_dir / f"{run_prefix}-outpaint-mask.png"
+                feathered_mask.save(norm_mask_path, format="PNG")
+                out["mask_path"] = norm_mask_path.resolve().as_posix()
+                log(f"Generated feathered outpaint mask at native {native_w}x{native_h}: {out['mask_path']}")
+
+            else:
+                log(f"Auto-calculated native resolution for img2img: {native_w}x{native_h} (source: {source_path})")
+                if cur_w != native_w or cur_h != native_h:
+                    resized_im = src_im.convert("RGB").resize((native_w, native_h), Image.Resampling.LANCZOS)
+                    norm_path = temp_dir / f"{run_prefix}-norm.png"
+                    resized_im.save(norm_path, format="PNG")
+                    out["source_path"] = norm_path.resolve().as_posix()
+                    log(f"Resized img2img source image from {cur_w}x{cur_h} to native {native_w}x{native_h}: {out['source_path']}")
+                if user_mask_l is not None:
+                    resized_mask = user_mask_l.resize((native_w, native_h), Image.Resampling.BILINEAR)
+                    norm_mask_path = temp_dir / f"{run_prefix}-norm-mask.png"
+                    resized_mask.save(norm_mask_path, format="PNG")
+                    out["mask_path"] = norm_mask_path.resolve().as_posix()
+                    log(f"Prepared normalized inpainting mask at native {native_w}x{native_h}: {out['mask_path']}")
+    except Exception as ex:
+        raise _ImageRequestError(f"Failed to pre-process source image/mask: {ex}")
+
+    out["native"] = (native_w, native_h)
+    out["target"] = (target_w, target_h)
+    return out
+
+
+def _resolution_warnings(engine_name: str, target_w: int, target_h: int, native_w: int, native_h: int) -> List[str]:
+    """Non-fatal warnings about aspect ratio and resolution bounds."""
+    warnings: List[str] = []
+    req_ar = target_w / max(1, target_h)
+    if req_ar > 2.4 or req_ar < (1.0 / 2.4):
+        warnings.append(
+            f"Requested aspect ratio ({target_w}x{target_h}, AR={req_ar:.2f}) exceeds optimal diffusion "
+            f"bounds [1:2.4 .. 2.4:1] for engine '{engine_name}'."
+        )
+    if target_w * target_h > int(1.1 * 1024 * 1024):
+        warnings.append(
+            f"Target resolution ({target_w}x{target_h}) exceeds optimal ~1.0 MP native generation "
+            f"({native_w}x{native_h}); output was upscaled via Lanczos."
+        )
+    for w_msg in warnings:
+        log(f"Warning: {w_msg}")
+    return warnings
+
+
+def _resolved_spec(params: Dict[str, Any], **overrides: Any) -> Dict[str, Any]:
+    spec = {k: v for k, v in params.items() if k not in ("custom_filename", "run_prefix")}
+    spec.update(overrides)
+    return spec
+
+
 def generate_image(params: Dict[str, Any]) -> Tuple[bool, Optional[str], Optional[str], Dict[str, Any]]:
     """
     Unified entry point for image generation across all engines (SDXL, Pony, FLUX.1, FLUX.2).
     Takes a canonical image_spec dictionary matching schemas/requests/image_generate.json.
     Returns: (success, image_path, None, metadata)
     """
+    try:
+        return _generate_image(params)
+    except _ImageRequestError as ex:
+        return False, None, None, {"error": str(ex)}
+
+
+def _generate_image(params: Dict[str, Any]) -> Tuple[bool, Optional[str], Optional[str], Dict[str, Any]]:
     from PIL import Image
 
     prompt = str(params.get("prompt") or "").strip()
     if not prompt and not params.get("image_path"):
-        return False, None, None, {"error": "Parameter 'prompt' is required for image generation when 'image_path' is not specified"}
+        raise _ImageRequestError("Parameter 'prompt' is required for image generation when 'image_path' is not specified")
 
     raw_engine = str(params.get("engine") or "").strip().lower()
     if not raw_engine:
-        return False, None, None, {"error": "Parameter 'engine' is required for image generation"}
-
+        raise _ImageRequestError("Parameter 'engine' is required for image generation")
     if raw_engine not in IMAGE_GENERATOR_REGISTRY:
-        allowed = list(IMAGE_GENERATOR_REGISTRY.keys())
-        return False, None, None, {
-            "error": f"Unsupported image engine '{raw_engine}'. Allowed values: {allowed}"
-        }
-
+        raise _ImageRequestError(
+            f"Unsupported image engine '{raw_engine}'. Allowed values: {list(IMAGE_GENERATOR_REGISTRY.keys())}"
+        )
     engine_name = raw_engine
     gen_cls = IMAGE_GENERATOR_REGISTRY[raw_engine]
 
     model = str(params.get("model") or params.get("checkpoint") or "").strip()
     if not model:
-        return False, None, None, {"error": "Parameter 'model' is required for image generation"}
+        raise _ImageRequestError("Parameter 'model' is required for image generation")
 
     steps = int(params["steps"]) if params.get("steps") is not None else None
     seed = int(_opt(params, "seed", -1))
@@ -224,259 +440,77 @@ def generate_image(params: Dict[str, Any]) -> Tuple[bool, Optional[str], Optiona
     elif "lora" in params and params["lora"]:
         loras = [{"name": str(params["lora"]), "strength": float(_opt(params, "lora_strength", 0.8))}]
 
-    # Fit & dimension validation rules
     fit_mode = params.get("fit")
-    if fit_mode:
-        if not params.get("image_path"):
-            return False, None, None, {"error": "Parameter 'fit' requires 'image_path' to be provided."}
-        if fit_mode not in ("crop", "outpaint"):
-            return False, None, None, {"error": f"Invalid fit mode '{fit_mode}'. Allowed values: 'crop', 'outpaint'."}
-        if not (params.get("width") and params.get("height")):
-            return False, None, None, {"error": "Parameter 'fit' requires both 'width' and 'height' to be explicitly specified."}
-        target_w = snap_to_16(int(params["width"]))
-        target_h = snap_to_16(int(params["height"]))
-    elif params.get("image_path") and (params.get("width") or params.get("height")):
-        return False, None, None, {
-            "error": "Manual 'width' and 'height' cannot be combined with 'image_path' unless 'fit' is specified ('crop' or 'outpaint')."
-        }
-    else:
-        target_w = snap_to_16(int(_opt(params, "width", 1024)))
-        target_h = snap_to_16(int(_opt(params, "height", 1024)))
+    target_w, target_h = _resolve_target_size(params, fit_mode)
+    denoise_val = float(_opt(params, "denoise", 0.85 if fit_mode == "outpaint" else 0.65))
+    run_prefix, custom_fn = _resolve_run_naming(params)
 
     source_img_path = None
     original_source_path = None
-    default_denoise = 0.85 if fit_mode == "outpaint" else 0.65
-    denoise_val = float(_opt(params, "denoise", default_denoise))
     prepared_mask_path = None
     original_mask_path = None
     warnings: List[str] = []
 
-    now_ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    rand_h = uuid.uuid4().hex[:6]
-    run_prefix = str(params.get("run_prefix") or "").strip()
-    custom_fn = params.get("custom_filename")
-    if not run_prefix:
-        if custom_fn:
-            stem = Path(custom_fn).stem
-            for suffix in ("-final", "-poster", "-anchor"):
-                if stem.endswith(suffix):
-                    stem = stem[:-len(suffix)]
-                    break
-            run_prefix = stem
-        else:
-            run_prefix = f"{now_ts}-{rand_h}"
-
-    if not custom_fn:
-        custom_fn = f"{run_prefix}-final.png"
-
     if params.get("image_path"):
-        raw_src = params["image_path"]
-        p = Path(raw_src)
-        if not p.is_file():
-            found = False
-            for parent_cand in [Path.cwd(), _images_dir(), Path(config.WORKFLOWS_DIR or ".")]:
-                cand = parent_cand / raw_src
-                if cand.is_file():
-                    p = cand
-                    found = True
-                    break
-            if not found:
-                return False, None, None, {"error": f"Source image for img2img not found on disk: {raw_src}"}
-        original_source_path = p.resolve().as_posix()
-        source_img_path = original_source_path
+        found = _find_on_disk(params["image_path"])
+        if found is None:
+            raise _ImageRequestError(f"Source image for img2img not found on disk: {params['image_path']}")
+        original_source_path = found.resolve().as_posix()
 
-        # Resolve optional user-provided mask path
-        raw_user_mask = params.get("mask_path")
         user_mask_l = None
-        if raw_user_mask:
-            p_mask = Path(raw_user_mask)
-            if not p_mask.is_file():
-                found_m = False
-                for parent_cand in [Path.cwd(), _images_dir(), Path(config.WORKFLOWS_DIR or ".")]:
-                    cand_m = parent_cand / raw_user_mask
-                    if cand_m.is_file():
-                        p_mask = cand_m
-                        found_m = True
-                        break
-                if not found_m:
-                    return False, None, None, {"error": f"Inpainting mask file not found on disk: {raw_user_mask}"}
-            original_mask_path = p_mask.resolve().as_posix()
+        if params.get("mask_path"):
+            original_mask_path, user_mask_l = _load_user_mask(original_source_path, params["mask_path"])
 
-            # Validate aspect ratio: |AR_mask - AR_src| / AR_src <= 0.01
+        prepared = _prepare_source_image(
+            params, fit_mode, engine_name, run_prefix, target_w, target_h, prompt, original_source_path, user_mask_l
+        )
+        source_img_path = prepared["source_path"]
+        prepared_mask_path = prepared["mask_path"]
+        native_w, native_h = prepared["native"]
+        target_w, target_h = prepared["target"]
+
+        if prepared["passive_image"] is not None:
+            log(f"Passive crop adaptation: saving cropped image without diffusion to {custom_fn}")
+            out_p = Path(custom_fn) if Path(custom_fn).is_absolute() else (_images_dir() / custom_fn)
             try:
-                with Image.open(original_source_path) as s_im, Image.open(original_mask_path) as m_im:
-                    s_w, s_h = s_im.size
-                    m_w, m_h = m_im.size
-                    ar_src = s_w / max(1, s_h)
-                    ar_mask = m_w / max(1, m_h)
-                    diff_pct = abs(ar_mask - ar_src) / ar_src
-                    if diff_pct > 0.01:
-                        return False, None, None, {
-                            "error": (
-                                f"Aspect ratio mismatch between source image ({s_w}x{s_h}, AR {ar_src:.2f}) "
-                                f"and inpainting mask ({m_w}x{m_h}, AR {ar_mask:.2f}, difference {diff_pct * 100:.1f}% > 1.0%). "
-                                f"Mask aspect ratio must match source image aspect ratio."
-                            )
-                        }
-                    if m_im.mode in ("RGBA", "LA"):
-                        alpha = m_im.split()[-1]
-                        extrema = alpha.getextrema()
-                        user_mask_l = alpha if extrema[0] != extrema[1] else m_im.convert("L")
-                    else:
-                        user_mask_l = m_im.convert("L")
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                final_im = prepared["passive_image"]
+                if (native_w, native_h) != (target_w, target_h):
+                    final_im = final_im.resize((target_w, target_h), Image.Resampling.LANCZOS)
+                final_im.save(out_p, format="PNG")
             except Exception as ex:
-                return False, None, None, {"error": f"Failed to validate inpainting mask: {ex}"}
+                raise _ImageRequestError(f"Failed to pre-process source image/mask: {ex}")
 
-        try:
-            temp_dir = get_temp_dir()
-            with Image.open(source_img_path) as src_im:
-                cur_w, cur_h = src_im.size
-
-                if not fit_mode:
-                    # Without fit, target resolution is the optimal ~1MP native bucket for the source aspect ratio
-                    native_w, native_h = calculate_native_dimensions((cur_w, cur_h), engine=engine_name)
-                    target_w, target_h = native_w, native_h
-                else:
-                    native_w, native_h = calculate_native_dimensions((target_w, target_h), engine=engine_name)
-
-                if fit_mode == "crop":
-                    scale = max(native_w / cur_w, native_h / cur_h)
-                    new_w = max(1, round(cur_w * scale))
-                    new_h = max(1, round(cur_h * scale))
-                    scaled_im = src_im.convert("RGB").resize((new_w, new_h), Image.Resampling.LANCZOS)
-                    left = (new_w - native_w) // 2
-                    top = (new_h - native_h) // 2
-                    cropped_im = scaled_im.crop((left, top, left + native_w, top + native_h))
-
-                    norm_path = temp_dir / f"{run_prefix}-crop.png"
-                    cropped_im.save(norm_path, format="PNG")
-                    source_img_path = norm_path.resolve().as_posix()
-                    log(f"Cropped img2img source with fit='crop' from {cur_w}x{cur_h} to native {native_w}x{native_h}: {source_img_path}")
-
-                    if user_mask_l is not None:
-                        scaled_mask = user_mask_l.resize((new_w, new_h), Image.Resampling.BILINEAR)
-                        cropped_mask = scaled_mask.crop((left, top, left + native_w, top + native_h))
-                        norm_mask_path = temp_dir / f"{run_prefix}-crop-mask.png"
-                        cropped_mask.save(norm_mask_path, format="PNG")
-                        prepared_mask_path = norm_mask_path.resolve().as_posix()
-                        log(f"Cropped inpainting mask with fit='crop' to native {native_w}x{native_h}: {prepared_mask_path}")
-
-                    # Passive crop adaptation: if no prompt, no mask, and no explicit denoise in params,
-                    # we cleanly crop to target resolution without destructive empty-prompt diffusion
-                    if not prompt and user_mask_l is None and "denoise" not in params:
-                        log(f"Passive crop adaptation: saving cropped image without diffusion to {custom_fn}")
-                        out_p = Path(custom_fn) if Path(custom_fn).is_absolute() else (_images_dir() / custom_fn)
-                        out_p.parent.mkdir(parents=True, exist_ok=True)
-                        if (native_w, native_h) != (target_w, target_h):
-                            final_im = cropped_im.resize((target_w, target_h), Image.Resampling.LANCZOS)
-                            final_im.save(out_p, format="PNG")
-                        else:
-                            cropped_im.save(out_p, format="PNG")
-
-                        resolved_spec = {k: v for k, v in params.items() if k not in ("custom_filename", "run_prefix")}
-                        resolved_spec["engine"] = engine_name
-                        resolved_spec["model"] = model
-                        resolved_spec["seed"] = seed
-                        resolved_spec["width"] = target_w
-                        resolved_spec["height"] = target_h
-                        resolved_spec["fit"] = fit_mode
-                        resolved_spec["image_path"] = original_source_path or source_img_path
-
-                        spec_filename = f"{run_prefix}-spec.json"
-                        workflows_dir = Path(config.WORKFLOWS_DIR) if config.WORKFLOWS_DIR and Path(config.WORKFLOWS_DIR).is_dir() else out_p.parent
-                        spec_path = (workflows_dir / spec_filename).resolve().as_posix()
-                        try:
-                            with open(spec_path, "w", encoding="utf-8") as sf:
-                                json.dump(resolved_spec, sf, indent=2, ensure_ascii=False)
-                        except Exception as ex:
-                            log(f"Warning: Failed to save image spec to {spec_path}: {ex}")
-
-                        return True, out_p.resolve().as_posix(), None, {
-                            "run_prefix": run_prefix,
-                            "spec_path": spec_path,
-                            "seed": seed,
-                            "width": target_w,
-                            "height": target_h,
-                            "native_width": native_w,
-                            "native_height": native_h,
-                            "engine": engine_name,
-                            "model": model,
-                            "passive_crop": True,
-                            **({"warnings": list(warnings)} if warnings else {})
-                        }
-
-                elif fit_mode == "outpaint":
-                    scale = min(native_w / cur_w, native_h / cur_h)
-                    new_w = max(1, round(cur_w * scale))
-                    new_h = max(1, round(cur_h * scale))
-                    scaled_im = src_im.convert("RGB").resize((new_w, new_h), Image.Resampling.LANCZOS)
-
-                    offset_x = (native_w - new_w) // 2
-                    offset_y = (native_h - new_h) // 2
-
-                    padded_im = _pad_image_edge(scaled_im, native_w, native_h, offset_x, offset_y)
-                    norm_path = temp_dir / f"{run_prefix}-outpaint.png"
-                    padded_im.save(norm_path, format="PNG")
-                    source_img_path = norm_path.resolve().as_posix()
-                    log(f"Padded img2img source with fit='outpaint' from {cur_w}x{cur_h} to native {native_w}x{native_h}: {source_img_path}")
-
-                    feathered_mask = _make_Mask_for_outpaint(
-                        native_w, native_h, new_w, new_h, offset_x, offset_y, user_mask_l
-                    )
-                    norm_mask_path = temp_dir / f"{run_prefix}-outpaint-mask.png"
-                    feathered_mask.save(norm_mask_path, format="PNG")
-                    prepared_mask_path = norm_mask_path.resolve().as_posix()
-                    log(f"Generated feathered outpaint mask at native {native_w}x{native_h}: {prepared_mask_path}")
-
-                else:
-                    log(f"Auto-calculated native resolution for img2img: {native_w}x{native_h} (source: {source_img_path})")
-                    if cur_w != native_w or cur_h != native_h:
-                        resized_im = src_im.convert("RGB").resize((native_w, native_h), Image.Resampling.LANCZOS)
-                        norm_path = temp_dir / f"{run_prefix}-norm.png"
-                        resized_im.save(norm_path, format="PNG")
-                        source_img_path = norm_path.resolve().as_posix()
-                        log(f"Resized img2img source image from {cur_w}x{cur_h} to native {native_w}x{native_h}: {source_img_path}")
-
-                    if user_mask_l is not None:
-                        resized_mask = user_mask_l.resize((native_w, native_h), Image.Resampling.BILINEAR)
-                        norm_mask_path = temp_dir / f"{run_prefix}-norm-mask.png"
-                        resized_mask.save(norm_mask_path, format="PNG")
-                        prepared_mask_path = norm_mask_path.resolve().as_posix()
-                        log(f"Prepared normalized inpainting mask at native {native_w}x{native_h}: {prepared_mask_path}")
-
-        except Exception as ex:
-            return False, None, None, {"error": f"Failed to pre-process source image/mask: {ex}"}
-
+            spec_path = _write_spec(run_prefix, _resolved_spec(
+                params, engine=engine_name, model=model, seed=seed, width=target_w, height=target_h,
+                fit=fit_mode, image_path=original_source_path or source_img_path,
+            ), out_p.parent)
+            return True, out_p.resolve().as_posix(), None, {
+                "run_prefix": run_prefix,
+                "spec_path": spec_path,
+                "seed": seed,
+                "width": target_w,
+                "height": target_h,
+                "native_width": native_w,
+                "native_height": native_h,
+                "engine": engine_name,
+                "model": model,
+                "passive_crop": True,
+            }
     elif params.get("mask_path"):
-        return False, None, None, {"error": "Parameter 'mask_path' requires 'image_path' to be provided."}
+        raise _ImageRequestError("Parameter 'mask_path' requires 'image_path' to be provided.")
     else:
         if denoise_val != 1.0:
             log(f"Notice: Normalizing denoise from {denoise_val} to 1.0 for pure txt2img generation.")
             denoise_val = 1.0
         native_w, native_h = calculate_native_dimensions((target_w, target_h), engine=engine_name)
 
-    # Check optimal aspect ratio and resolution bounds -> emit non-fatal warnings
-    req_ar = target_w / max(1, target_h)
-    if req_ar > 2.4 or req_ar < (1.0 / 2.4):
-        w_msg = (
-            f"Requested aspect ratio ({target_w}x{target_h}, AR={req_ar:.2f}) exceeds optimal diffusion "
-            f"bounds [1:2.4 .. 2.4:1] for engine '{engine_name}'."
-        )
-        warnings.append(w_msg)
-        log(f"Warning: {w_msg}")
-
-    if target_w * target_h > int(1.1 * 1024 * 1024):
-        w_msg = (
-            f"Target resolution ({target_w}x{target_h}) exceeds optimal ~1.0 MP native generation "
-            f"({native_w}x{native_h}); output was upscaled via Lanczos."
-        )
-        warnings.append(w_msg)
-        log(f"Warning: {w_msg}")
+    warnings = _resolution_warnings(engine_name, target_w, target_h, native_w, native_h)
 
     try:
         generator = create_image_generator(engine_name, settings=params)
     except Exception as ex:
-        return False, None, None, {"error": f"Failed to instantiate generator for engine '{engine_name}': {ex}"}
+        raise _ImageRequestError(f"Failed to instantiate generator for engine '{engine_name}': {ex}")
 
     req = ImageRequest(
         prompt=prompt,
@@ -518,38 +552,22 @@ def generate_image(params: Dict[str, Any]) -> Tuple[bool, Optional[str], Optiona
 
         actual_seed = res.metadata.get("seed", seed)
 
-        resolved_spec = {
-            k: v for k, v in params.items()
-            if k not in ("custom_filename", "run_prefix")
-        }
-        resolved_spec["engine"] = engine_name
-        resolved_spec["model"] = res.metadata.get("model") or model
-        resolved_spec["seed"] = actual_seed
+        spec = _resolved_spec(params, engine=engine_name, model=res.metadata.get("model") or model, seed=actual_seed)
         if not (params.get("image_path") and not fit_mode):
-            resolved_spec["width"] = target_w
-            resolved_spec["height"] = target_h
+            spec["width"] = target_w
+            spec["height"] = target_h
         if fit_mode:
-            resolved_spec["fit"] = fit_mode
+            spec["fit"] = fit_mode
         if original_source_path or source_img_path:
-            resolved_spec["image_path"] = original_source_path or source_img_path
-            resolved_spec["denoise"] = denoise_val
+            spec["image_path"] = original_source_path or source_img_path
+            spec["denoise"] = denoise_val
         if original_mask_path:
-            resolved_spec["mask_path"] = original_mask_path
+            spec["mask_path"] = original_mask_path
         elif prepared_mask_path and fit_mode == "outpaint":
-            resolved_spec["mask_path"] = prepared_mask_path
-
-        spec_filename = f"{run_prefix}-spec.json"
-        workflows_dir = Path(config.WORKFLOWS_DIR) if config.WORKFLOWS_DIR and Path(config.WORKFLOWS_DIR).is_dir() else p_img.parent
-        spec_path = (workflows_dir / spec_filename).resolve().as_posix()
-        try:
-            with open(spec_path, "w", encoding="utf-8") as f:
-                json.dump(resolved_spec, f, indent=2, ensure_ascii=False)
-            log(f"Saved resolved image specification: {spec_path}")
-        except Exception as ex:
-            log(f"Warning: Failed to save image spec to {spec_path}: {ex}")
+            spec["mask_path"] = prepared_mask_path
 
         res.metadata["run_prefix"] = run_prefix
-        res.metadata["spec_path"] = spec_path
+        res.metadata["spec_path"] = _write_spec(run_prefix, spec, p_img.parent)
         res.metadata["seed"] = actual_seed
         res.metadata["width"] = target_w
         res.metadata["height"] = target_h

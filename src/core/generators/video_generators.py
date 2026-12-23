@@ -47,6 +47,77 @@ class BaseVideoGenerator(BaseGenerator):
         """True when consecutive blocks can chain through saved tail latents (overlap > 0)."""
         return bool(cls.supports_latent_prefix)
 
+    def _append_video_output(
+        self,
+        wf: Dict[str, Any],
+        images: List[Any],
+        *,
+        width: int,
+        height: int,
+        fps: int,
+        fps_mult: int,
+        size_mult: float,
+        final_fps: int,
+        prefix_str: str,
+        label: str = "",
+        snap: Optional[Any] = None,
+        allow_downscale: bool = False,
+    ) -> None:
+        """Appends the shared tail of every video graph: optional RIFE VFI, optional rescale, CreateVideo, SaveVideo.
+
+        `images` is the [node, slot] reference of the decoded (and sliced) frames. `snap(w, h)` rounds the rescaled size
+        (takes the unrounded scaled size; defaults to the base grid); `allow_downscale` lets size_mult < 1 shrink the output.
+        """
+        tag = f" ({label})" if label else ""
+        if fps_mult > 1:
+            wf["vfi_core"] = {
+                "inputs": {
+                    "ckpt_name": "rife47.pth",
+                    "frames": images,
+                    "clear_cache_after_n_frames": 10,
+                    "multiplier": fps_mult,
+                    "fast_mode": True,
+                    "ensemble": True,
+                    "scale_factor": 1.0,
+                    "dtype": "float32",
+                    "torch_compile": False,
+                    "batch_size": 1
+                },
+                "class_type": "RIFE VFI"
+            }
+            images = ["vfi_core", 0]
+            log(f"Configured RIFE VFI frame interpolation{tag}: multiplier={fps_mult} ({fps}fps -> {final_fps}fps)")
+
+        if (size_mult != 1.0) if allow_downscale else (size_mult > 1.0):
+            snap = snap or (lambda w, h: self.snap_dimensions(int(round(w)), int(round(h))))
+            target_w, target_h = snap(width * size_mult, height * size_mult)
+            wf["scale_core"] = {
+                "inputs": {
+                    "image": images,
+                    "upscale_method": "lanczos",
+                    "width": target_w,
+                    "height": target_h,
+                    "crop": "disabled"
+                },
+                "class_type": "ImageScale"
+            }
+            images = ["scale_core", 0]
+            log(f"Configured ImageScale (lanczos{', ' + label if label else ''}): {width}x{height} -> {target_w}x{target_h} (scale={size_mult})")
+
+        wf["create_video"] = {
+            "inputs": {"images": images, "fps": final_fps},
+            "class_type": "CreateVideo"
+        }
+        wf["save_video"] = {
+            "inputs": {
+                "video": ["create_video", 0],
+                "filename_prefix": prefix_str,
+                "format": "mp4",
+                "codec": "h264"
+            },
+            "class_type": "SaveVideo"
+        }
+
     @classmethod
     def get_samplers(cls, model: str = "") -> List[str]:
         return [cls.default_sampler]
@@ -692,63 +763,15 @@ class BaseWanVideoGenerator(BaseVideoGenerator):
         else:
             video_images_input = ["vae_decode", 0]
 
-        # Post-core processing: VFI frame interpolation and/or spatial upscale
+        # Post-core output: VFI frame interpolation and/or spatial upscale
         fps_mult = max(1, int(request.fps_multiplier or self.settings.get("fps_multiplier", 1)))
         size_mult = float(request.size_multiplier if request.size_multiplier is not None else self.settings.get("size_multiplier", 1.0))
         final_fps = int(round(fps * fps_mult))
 
-        if fps_mult > 1:
-            wf["vfi_core"] = {
-                "inputs": {
-                    "ckpt_name": "rife47.pth",
-                    "frames": video_images_input,
-                    "clear_cache_after_n_frames": 10,
-                    "multiplier": fps_mult,
-                    "fast_mode": True,
-                    "ensemble": True,
-                    "scale_factor": 1.0,
-                    "dtype": "float32",
-                    "torch_compile": False,
-                    "batch_size": 1
-                },
-                "class_type": "RIFE VFI"
-            }
-            video_images_input = ["vfi_core", 0]
-            log(f"Configured RIFE VFI frame interpolation: multiplier={fps_mult} ({fps}fps -> {final_fps}fps)")
-
-        if size_mult > 1.0:
-            target_w, target_h = self.snap_dimensions(int(round(width * size_mult)), int(round(height * size_mult)))
-            wf["scale_core"] = {
-                "inputs": {
-                    "image": video_images_input,
-                    "upscale_method": "lanczos",
-                    "width": target_w,
-                    "height": target_h,
-                    "crop": "disabled"
-                },
-                "class_type": "ImageScale"
-            }
-            video_images_input = ["scale_core", 0]
-            log(f"Configured ImageScale (lanczos): {width}x{height} -> {target_w}x{target_h} (scale={size_mult})")
-
-        wf.update({
-            "create_video": {
-                "inputs": {
-                    "images": video_images_input,
-                    "fps": final_fps
-                },
-                "class_type": "CreateVideo"
-            },
-            "save_video": {
-                "inputs": {
-                    "video": ["create_video", 0],
-                    "filename_prefix": prefix_str,
-                    "format": "mp4",
-                    "codec": "h264"
-                },
-                "class_type": "SaveVideo"
-            }
-        })
+        self._append_video_output(
+            wf, video_images_input, width=width, height=height, fps=fps, fps_mult=fps_mult,
+            size_mult=size_mult, final_fps=final_fps, prefix_str=prefix_str,
+        )
 
         if request.save_tail and request.tail_frames > 0:
             wf["cut_tail_latent"] = {
@@ -1338,63 +1361,15 @@ class LtxVideoGenerator(BaseVideoGenerator):
         else:
             video_images_input = ["vae_decode", 0]
 
-        # Post-core processing: VFI frame interpolation and/or spatial upscale
+        # Post-core output: VFI frame interpolation and/or spatial upscale
         fps_mult = max(1, int(request.fps_multiplier or self.settings.get("fps_multiplier", 1)))
         size_mult = float(request.size_multiplier if request.size_multiplier is not None else self.settings.get("size_multiplier", 1.0))
         final_fps = int(round(fps * fps_mult))
 
-        if fps_mult > 1:
-            wf["vfi_core"] = {
-                "inputs": {
-                    "ckpt_name": "rife47.pth",
-                    "frames": video_images_input,
-                    "clear_cache_after_n_frames": 10,
-                    "multiplier": fps_mult,
-                    "fast_mode": True,
-                    "ensemble": True,
-                    "scale_factor": 1.0,
-                    "dtype": "float32",
-                    "torch_compile": False,
-                    "batch_size": 1
-                },
-                "class_type": "RIFE VFI"
-            }
-            video_images_input = ["vfi_core", 0]
-            log(f"Configured RIFE VFI frame interpolation (LTX): multiplier={fps_mult} ({fps}fps -> {final_fps}fps)")
-
-        if size_mult > 1.0:
-            target_w, target_h = self.snap_dimensions(int(round(width * size_mult)), int(round(height * size_mult)))
-            wf["scale_core"] = {
-                "inputs": {
-                    "image": video_images_input,
-                    "upscale_method": "lanczos",
-                    "width": target_w,
-                    "height": target_h,
-                    "crop": "disabled"
-                },
-                "class_type": "ImageScale"
-            }
-            video_images_input = ["scale_core", 0]
-            log(f"Configured ImageScale (lanczos, LTX): {width}x{height} -> {target_w}x{target_h} (scale={size_mult})")
-
-        wf.update({
-            "create_video": {
-                "inputs": {
-                    "images": video_images_input,
-                    "fps": final_fps
-                },
-                "class_type": "CreateVideo"
-            },
-            "save_video": {
-                "inputs": {
-                    "video": ["create_video", 0],
-                    "filename_prefix": prefix_str,
-                    "format": "mp4",
-                    "codec": "h264"
-                },
-                "class_type": "SaveVideo"
-            }
-        })
+        self._append_video_output(
+            wf, video_images_input, width=width, height=height, fps=fps, fps_mult=fps_mult,
+            size_mult=size_mult, final_fps=final_fps, prefix_str=prefix_str, label="LTX",
+        )
 
         save_tail_latent = bool(single_pass and request.save_tail and request.tail_frames > 0)
         if save_tail_latent:
@@ -1759,56 +1734,15 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
             }
             video_images_input = ["slice_core", 0]
             log(f"Configured ComfyUI ImageFromBatch core (Hunyuan): start={slice_start}, length={request.core_frames}")
-        if fps_mult > 1:
-            wf["vfi_core"] = {
-                "inputs": {
-                    "ckpt_name": "rife47.pth",
-                    "frames": video_images_input,
-                    "clear_cache_after_n_frames": 10,
-                    "multiplier": fps_mult,
-                    "fast_mode": True,
-                    "ensemble": True,
-                    "scale_factor": 1.0,
-                    "dtype": "float32",
-                    "torch_compile": False,
-                    "batch_size": 1
-                },
-                "class_type": "RIFE VFI"
-            }
-            video_images_input = ["vfi_core", 0]
-            log(f"Configured RIFE VFI frame interpolation (Hunyuan): multiplier={fps_mult} ({base_fps}fps -> {final_fps}fps)")
-
-        if size_mult != 1.0:
-            target_w = snap_to_step(int(width * size_mult), step=self.spatial_stride, default=width)
-            target_h = snap_to_step(int(height * size_mult), step=self.spatial_stride, default=height)
-            wf["scale_core"] = {
-                "inputs": {
-                    "image": video_images_input,
-                    "upscale_method": "lanczos",
-                    "width": target_w,
-                    "height": target_h,
-                    "crop": "disabled"
-                },
-                "class_type": "ImageScale"
-            }
-            video_images_input = ["scale_core", 0]
-
-        wf["create_video"] = {
-            "class_type": "CreateVideo",
-            "inputs": {
-                "images": video_images_input,
-                "fps": final_fps
-            }
-        }
-        wf["save_video"] = {
-            "class_type": "SaveVideo",
-            "inputs": {
-                "video": ["create_video", 0],
-                "filename_prefix": prefix_str,
-                "format": "mp4",
-                "codec": "h264"
-            }
-        }
+        self._append_video_output(
+            wf, video_images_input, width=width, height=height, fps=base_fps, fps_mult=fps_mult,
+            size_mult=size_mult, final_fps=final_fps, prefix_str=prefix_str, label="Hunyuan",
+            snap=lambda w, h: (
+                snap_to_step(int(w), step=self.spatial_stride, default=width),
+                snap_to_step(int(h), step=self.spatial_stride, default=height),
+            ),
+            allow_downscale=True,
+        )
 
         # Tail latent slicing (LatentCut)
         if request.save_tail and request.tail_frames > 0:
