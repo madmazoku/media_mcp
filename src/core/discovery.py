@@ -15,7 +15,7 @@ from typing import Dict, Any, List, Optional, Tuple
 from . import config
 from . import a1111_client
 from . import comfy_client
-from .lora_compat import lora_fits_model
+from .lora_compat import lora_fits_model, lora_sdxl_subfamily, model_sdxl_subfamily, sdxl_subfamilies_conflict
 from .lora_inspector import (
     read_safetensors_header,
     extract_triggers_from_metadata,
@@ -386,7 +386,8 @@ def get_loras_for_model(engine: str, model: str, pattern: Optional[str] = None) 
     ]
     Extracts trigger words and architecture compatibility from .safetensors headers.
     Compatibility with the concrete model is decided first by comparing LoRA layer shapes with the model's layers
-    (lora_compat); when that cannot be decided the engine's family/metadata heuristics apply.
+    (lora_compat); when that cannot be decided the engine's family/metadata heuristics apply. For SDXL engines a LoRA
+    that clearly belongs to Pony is dropped for an Illustrious model and vice versa (names, trained-on model, tags).
     If 'pattern' is provided, filters case-insensitively using Python regex against name and triggers.
     """
     from .generators.factory import IMAGE_GENERATOR_REGISTRY, VIDEO_GENERATOR_REGISTRY
@@ -402,6 +403,7 @@ def get_loras_for_model(engine: str, model: str, pattern: Optional[str] = None) 
 
     results = []
     model_header = _resolve_model_header(gen_cls, mod)
+    model_sub = model_sdxl_subfamily(mod) if gen_cls.family == "sdxl" else None
     if gen_cls.service == "comfyui":
         try:
             raw_loras = comfy_client.get_loras()
@@ -419,6 +421,8 @@ def get_loras_for_model(engine: str, model: str, pattern: Optional[str] = None) 
 
             layer_fit = lora_fits_model(header, model_header)
             if layer_fit is False:
+                continue
+            if model_sub and sdxl_subfamilies_conflict(lora_sdxl_subfamily(header, full_path or l_name), model_sub):
                 continue
             is_match = layer_fit is True or gen_cls.matches_lora(header=header, meta=meta, filename=full_path or l_name)
             if not is_match:
@@ -457,6 +461,8 @@ def get_loras_for_model(engine: str, model: str, pattern: Optional[str] = None) 
 
             layer_fit = lora_fits_model(header, model_header)
             if layer_fit is False:
+                continue
+            if model_sub and sdxl_subfamilies_conflict(lora_sdxl_subfamily(header, l_path or l_name), model_sub):
                 continue
             is_match = layer_fit is True or gen_cls.matches_lora(header=header, meta=meta, filename=l_path or l_name)
             if not is_match:

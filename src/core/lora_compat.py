@@ -117,3 +117,54 @@ def lora_fits_model(lora_header: Optional[Dict[str, Any]], model_header: Optiona
         if inside / len(modules) < MIN_DIM_OVERLAP:
             return False
     return None
+
+
+# --- SDXL sub-families -----------------------------------------------------------------------------------------
+# Pony and Illustrious/NoobAI checkpoints share the SDXL layers, so shapes cannot tell their LoRAs apart. Training
+# metadata, tags and names can. Anything not clearly one of them stays "unknown" and is never filtered out.
+
+_PONY_RGX = re.compile(r"pony(?!tail)|pdxl|\(pony\)")
+_ILLUSTRIOUS_RGX = re.compile(r"illustrious|ilxl|noobai|noob[-_ ]?xl|\(illustrious\)|(?:^|[_\-. /])ill(?:$|[_\-. /])")
+_ILLUSTRIOUS_TAG_RGX = re.compile(r'"(?:newest|very awa|absurdres)"')
+
+
+def _one_family(found: Set[str]) -> Optional[str]:
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def lora_sdxl_subfamily(header: Optional[Dict[str, Any]], filename: str = "") -> Optional[str]:
+    """'pony' / 'illustrious' when the LoRA says so unambiguously (file name, trained-on model name, tag set)."""
+    meta = header.get("__metadata__", {}) if isinstance(header, dict) else {}
+    meta = meta if isinstance(meta, dict) else {}
+    found: Set[str] = set()
+    text_sources = (
+        str(filename or "").replace("\\", "/").lower(),
+        str(meta.get("ss_sd_model_name") or meta.get("sshs_model_name") or "").lower(),
+    )
+    for text in text_sources:
+        if _PONY_RGX.search(text):
+            found.add("pony")
+        if _ILLUSTRIOUS_RGX.search(text):
+            found.add("illustrious")
+    tags = str(meta.get("ss_tag_frequency") or "")
+    if "score_9" in tags:
+        found.add("pony")
+    if _ILLUSTRIOUS_TAG_RGX.search(tags):
+        found.add("illustrious")
+    return _one_family(found)
+
+
+def model_sdxl_subfamily(model_name: str) -> Optional[str]:
+    """'pony' / 'illustrious' from the checkpoint's folder and file name (A1111 titles keep the folder)."""
+    text = str(model_name or "").replace("\\", "/").lower()
+    found: Set[str] = set()
+    if _PONY_RGX.search(text):
+        found.add("pony")
+    if _ILLUSTRIOUS_RGX.search(text):
+        found.add("illustrious")
+    return _one_family(found)
+
+
+def sdxl_subfamilies_conflict(lora_sub: Optional[str], model_sub: Optional[str]) -> bool:
+    """True only when both are known and different."""
+    return bool(lora_sub and model_sub and lora_sub != model_sub)

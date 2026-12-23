@@ -102,5 +102,54 @@ class DiscoveryUsesModelTests(unittest.TestCase):
         self.assertEqual(names, ["a", "b"])
 
 
+class SdxlSubfamilyTests(unittest.TestCase):
+    def test_lora_subfamily_signals(self):
+        from core.lora_compat import lora_sdxl_subfamily as sub
+        self.assertEqual(sub({}, "Hermione_Pony_v2.safetensors"), "pony")
+        self.assertEqual(sub({}, "Style_(Illustrious)_(AD).safetensors"), "illustrious")
+        self.assertEqual(sub({}, "sauna_ilxl_v1.safetensors"), "illustrious")
+        self.assertEqual(sub({"__metadata__": {"ss_tag_frequency": '{"x": {"score_9": 4}}'}}, "a.safetensors"), "pony")
+        self.assertEqual(sub({"__metadata__": {"ss_sd_model_name": "illustriousXL_v01.safetensors"}}, "a.safetensors"), "illustrious")
+
+    def test_ponytail_is_not_pony_and_mixed_signals_are_unknown(self):
+        from core.lora_compat import lora_sdxl_subfamily as sub
+        self.assertIsNone(sub({}, "Deepthroat_PonytailHandle.safetensors"))
+        self.assertIsNone(sub({}, "Norasuko_Style_for_PonyXL__Illustrious.safetensors"))
+        self.assertIsNone(sub({}, "plain_character.safetensors"))
+
+    def test_model_subfamily_from_folder_and_name(self):
+        from core.lora_compat import model_sdxl_subfamily as sub
+        self.assertEqual(sub("pony\\autismmixSDXL_autismmixPony.safetensors [821aa5537f]"), "pony")
+        self.assertEqual(sub("illustrious\\waiIllustriousSDXL_v170.safetensors [f116b0c78f]"), "illustrious")
+        self.assertIsNone(sub("sdxl\\JuggernautXL_Ragnarok_ByRunDiffusion.safetensors"))
+
+    def test_conflict_only_when_both_known_and_different(self):
+        from core.lora_compat import sdxl_subfamilies_conflict as c
+        self.assertTrue(c("pony", "illustrious"))
+        self.assertFalse(c("pony", "pony"))
+        self.assertFalse(c(None, "pony"))
+        self.assertFalse(c("pony", None))
+
+
+class DiscoveryDropsOtherSdxlSubfamilyTests(unittest.TestCase):
+    def test_pony_lora_hidden_for_illustrious_checkpoint(self):
+        loras = [
+            {"name": "ponyonly_pony", "path": "ponyonly_pony.safetensors"},
+            {"name": "illu_ilxl", "path": "illu_ilxl.safetensors"},
+            {"name": "generic", "path": "generic.safetensors"},
+        ]
+        with patch.object(discovery.a1111_client, "get_loras", return_value=loras), \
+             patch.object(discovery.a1111_client, "get_models", return_value=[]), \
+             patch.object(discovery.Path, "is_file", return_value=False):
+            ill = {x["name"] for x in discovery.get_loras_for_model("sdxl", "illustrious\\wai.safetensors [abcdef12]")}
+            pony = {x["name"] for x in discovery.get_loras_for_model("sdxl", "pony\\base.safetensors [abcdef12]")}
+            plain = {x["name"] for x in discovery.get_loras_for_model("sdxl", "sdxl\\base.safetensors [abcdef12]")}
+        self.assertNotIn("ponyonly_pony", ill)
+        self.assertIn("illu_ilxl", ill)
+        self.assertNotIn("illu_ilxl", pony)
+        self.assertEqual({"ponyonly_pony", "illu_ilxl", "generic"} & plain, {"ponyonly_pony", "illu_ilxl", "generic"})
+        self.assertIn("generic", ill | pony)
+
+
 if __name__ == "__main__":
     unittest.main()
