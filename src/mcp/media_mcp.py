@@ -460,6 +460,10 @@ class MediaSseHandler(BaseHTTPRequestHandler):
         query_params = urllib.parse.parse_qs(parsed.query)
         session_id = query_params.get("session_id", [None])[0]
         session_q = _SSE_CLIENTS.get(session_id) if session_id else None
+        if session_id and session_q is None:
+            # A client posting to a session that does not exist (or already closed) must learn that, not get a stateless reply
+            self._reply_json(404, _jsonrpc_error(req.get("id") if isinstance(req, dict) else None, -32001, "Session not found"))
+            return
 
         if session_q is not None:
             # MCP SSE transport: acknowledge immediately, deliver the result over the event stream.

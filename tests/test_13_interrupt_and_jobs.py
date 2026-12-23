@@ -5,6 +5,7 @@ Regression tests for interrupt-flag hygiene and JobManager cancellation races.
 """
 
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
@@ -47,8 +48,38 @@ class TestInterruptHygiene(unittest.TestCase):
              patch.object(tools.a1111_client, "interrupt", return_value=True):
             res = tools.execute_media_interrupt({})
 
-        self.assertTrue(res["interrupted"])
+        self.assertFalse(res["interrupted"])  # nothing was running: the answer must not claim an interruption
+        self.assertIn("Nothing was running", res["message"])
         self.assertEqual(calls.count("/interrupt"), 1)
+
+    def test_media_interrupt_reports_true_while_gpu_is_busy(self):
+        with patch.object(comfy_client, "make_request", return_value={}), \
+             patch.object(tools.a1111_client, "interrupt", return_value=True), \
+             tools._GPU_LOCK:
+            res = tools.execute_media_interrupt({})
+        self.assertTrue(res["interrupted"])
+
+    def test_reload_modules_refuses_while_generation_runs(self):
+        with patch.object(tools, "RELOAD_LOCK_TIMEOUT_SEC", 0.05), \
+             patch.object(tools, "reload_core_modules") as reload_mock:
+            holder_ready = threading.Event()
+            release = threading.Event()
+
+            def hold():
+                with tools._GPU_LOCK:
+                    holder_ready.set()
+                    release.wait(5)
+
+            t = threading.Thread(target=hold)
+            t.start()
+            holder_ready.wait(5)
+            try:
+                with self.assertRaises(RuntimeError):
+                    tools.execute_media_reload_modules({})
+                reload_mock.assert_not_called()
+            finally:
+                release.set()
+                t.join()
 
     def test_request_interrupt_can_skip_backend_notification(self):
         with patch.object(comfy_client, "interrupt") as ci:

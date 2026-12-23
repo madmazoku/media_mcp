@@ -207,6 +207,12 @@ class TestHttpServer(unittest.TestCase):
         self.assertEqual(resp.status, 200)
         self.assertIn("tools", json.loads(data)["result"])
 
+    def test_post_to_unknown_session_is_404(self):
+        body = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "ping"})
+        resp, data = self._req("POST", "/messages?session_id=deadbeef", {"Content-Type": "application/json"}, body)
+        self.assertEqual(resp.status, 404)
+        self.assertEqual(json.loads(data)["error"]["message"], "Session not found")
+
     def test_foreign_origin_is_rejected_and_allowed_origin_is_echoed(self):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         hdr = {"Content-Type": "application/json", "Origin": "http://evil.example"}

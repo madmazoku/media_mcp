@@ -150,6 +150,7 @@ def reload_core_modules() -> List[str]:
 # ---------------------------------------------------------------------------
 
 _GPU_LOCK = gpu_lock.GpuLock(gpu_lock.default_lock_path)
+RELOAD_LOCK_TIMEOUT_SEC = 5.0
 _VIDEO_JOB_QUEUE: queue.Queue = queue.Queue()
 _VIDEO_WORKER_THREAD: Optional[threading.Thread] = None
 _VIDEO_WORKER_LOCK = threading.Lock()
@@ -496,20 +497,35 @@ def execute_media_get_status(args: Dict[str, Any]) -> Dict[str, Any]:
 
 def execute_media_interrupt(args: Dict[str, Any]) -> Dict[str, Any]:
     from . import video_pipeline
+    # Was anything running at all? (a held GPU lock = a generation in flight, also from another process)
+    pipeline_running = bool(video_pipeline._PIPELINE_STATUS.get("is_running"))
+    if _GPU_LOCK.acquire(blocking=False):
+        _GPU_LOCK.release()
+        gpu_busy = False
+    else:
+        gpu_busy = True
     comfy_client.interrupt()
     a1111_client.interrupt()
     video_pipeline.request_interrupt(notify_backend=False)
     cancelled_job = JOB_MANAGER.cancel_active_job()
     if cancelled_job:
         msg = f"Interrupt signals dispatched; active job '{cancelled_job}' cancelled."
+    elif pipeline_running or gpu_busy:
+        msg = "Interrupt signals dispatched to ComfyUI, A1111 WebUI, and the active generation."
     else:
-        msg = "Interrupt signals dispatched to ComfyUI, A1111 WebUI, and Active Video Pipelines."
+        msg = "Nothing was running; interrupt signals were sent anyway and had no effect."
     log(msg)
-    return {"interrupted": True, "message": msg}
+    return {"interrupted": bool(cancelled_job or pipeline_running or gpu_busy), "message": msg}
 
 
 def execute_media_reload_modules(args: Dict[str, Any]) -> Dict[str, Any]:
-    reloaded = reload_core_modules()
+    # Reloading swaps module objects under running generators: only do it while the GPU is idle
+    if not _GPU_LOCK.acquire(blocking=True, timeout=RELOAD_LOCK_TIMEOUT_SEC):
+        raise RuntimeError("Cannot reload modules while a generation is running; wait for it to finish or call media_interrupt.")
+    try:
+        reloaded = reload_core_modules()
+    finally:
+        _GPU_LOCK.release()
     msg = f"Hot-reloaded {len(reloaded)} core modules in topological order:\n" + "\n".join(f"- {m}" for m in reloaded)
     log(msg)
     return {
@@ -557,7 +573,7 @@ CORE_TOOLS: Dict[str, CoreTool] = {
     ),
     "video_generate": CoreTool(
         name="video_generate",
-        description="Generate multi-scene or single-block videos asynchronously using Wan 2.2 Fast (wan-fast), Wan 2.2 Full (wan-full), LTX-Video (ltx) or HunyuanVideo (hunyuan) with 5D latent-prefix chaining for Wan and last-frame chaining for LTX/Hunyuan. Synchronously validates and returns run_prefix immediately.",
+        description="Generate multi-scene or single-block videos asynchronously using Wan 2.2 Fast (wan-fast), Wan 2.2 Full (wan-full), LTX-Video (ltx) or HunyuanVideo (hunyuan) with both chaining modes: latent-prefix chaining (overlap > 0; good on Wan and LTX, weak on Hunyuan) and last-frame chaining (overlap = 0). Synchronously validates and returns run_prefix immediately.",
         handler=execute_video_generate,
     ),
     "media_get_job": CoreTool(

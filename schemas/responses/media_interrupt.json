@@ -11,7 +11,7 @@
   "properties": {
     "interrupted": {
       "type": "boolean",
-      "description": "True if interrupt signals were successfully dispatched"
+      "description": "True if a generation was actually running and was interrupted; false when nothing was running (signals are still sent, harmlessly)"
     },
     "message": {
       "type": "string",
