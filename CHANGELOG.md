@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Each release version `0.<N>.0` directly corresponds to task **AI-<N>**.
 
+## [0.24.0] - 2026-12-23 (AI-24)
+
+Outpaint (`fit: "outpaint"`) hides the seam between the original and the new area on every engine.
+
+### Changed
+- Default `denoise` for outpaint is 0.75 instead of 0.85: with mirrored context 0.85 repaints the strip into a different lighting, while 0.65 and lower lets the mirrored copy show through (checked on flux1 and sdxl).
+- FLUX.1, FLUX.2, Krea 2 and SDXL (ComfyUI) inpaint/outpaint wrap the model in ComfyUI `DifferentialDiffusion`, so the soft mask edge acts as a gradual denoise strength and the repainted area blends into the original instead of ending in a visible vertical edge.
+- SDXL on A1111 inpaint/outpaint turns on A1111's built-in "Soft Inpainting" script (`extensions-builtin/soft-inpainting`), the A1111 counterpart of Differential Diffusion. Engine settings `soft_inpainting` (default `true`) and `soft_inpainting_params` (default A1111's `[1, 0.5, 4, 0, 0.5, 2]`: schedule bias, preservation strength, transition contrast boost, mask influence, difference threshold, difference contrast) control it. Same source, seed and prompt: the brightness dip at the right seam shrank from about 20 to about 15 levels; no regressions seen.
+- The new area is filled by tiling the original with mirrored neighbours (horizontal, vertical and diagonal flips) instead of stretching the edge row/column, so lines and colours continue across the border for any padding width. The area is only context: the mask still repaints it.
+- The repaint mask reaches back into the original on every extended side with a linear ramp (255 -> 0) instead of a hard 4 px edge; sides that were not extended are untouched. New config key `outpaint_blend_percent` (default 6, max 25, `0` restores the strict edge) sets the ramp width as a share of the original's shorter side.
+
 ## [0.23.0] - 2026-12-23 (AI-23)
 
 LoRA compatibility checking against the concrete target model and Pony vs Illustrious separation.

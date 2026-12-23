@@ -121,6 +121,16 @@ def calculate_native_dimensions(
     return best[1], best[2]
 
 
+def _outpaint_blend_px(new_w: int, new_h: int) -> int:
+    """Width (px) of the soft transition that reaches from the new border into the original picture.
+
+    A configurable share (`outpaint_blend_percent`) of the shorter original side, capped at a quarter of it so the
+    transitions of opposite sides can never swallow the picture; 0 disables the transition.
+    """
+    share = max(0, int(config.OUTPAINT_BLEND_PERCENT))
+    return min(round(min(new_w, new_h) * share / 100), min(new_w, new_h) // 4)
+
+
 def _make_Mask_for_outpaint(
     width: int,
     height: int,
@@ -131,10 +141,12 @@ def _make_Mask_for_outpaint(
     user_mask_l: Any = None
 ) -> Any:
     """
-    Creates an 8-bit grayscale ('L') outpainting mask using pure PIL (no numpy required)
-    with 255 in padded borders, 0 (or user_mask_l) in center, and radius-4 Gaussian feathering.
+    Creates an 8-bit grayscale ('L') outpainting mask using pure PIL (no numpy required):
+    255 in the padded borders, 0 (or user_mask_l) over the original, a linear ramp 255 -> 0 reaching
+    `_outpaint_blend_px` pixels into the original on every side that was extended (sides without padding stay
+    untouched), and a radius-4 Gaussian feather on top.
     """
-    from PIL import Image, ImageFilter
+    from PIL import Image, ImageChops, ImageFilter
 
     base_mask = Image.new("L", (width, height), 255)
     if user_mask_l is not None:
@@ -144,37 +156,53 @@ def _make_Mask_for_outpaint(
         center_zero = Image.new("L", (new_w, new_h), 0)
         base_mask.paste(center_zero, (offset_x, offset_y))
 
+    blend = _outpaint_blend_px(new_w, new_h)
+    if blend > 0:
+        ramp = Image.linear_gradient("L")  # 0 (top) -> 255 (bottom)
+        down = ramp.resize((new_w, blend), Image.Resampling.BILINEAR)  # 0 -> 255 downwards
+        up = down.transpose(Image.Transpose.FLIP_TOP_BOTTOM)  # 255 -> 0 downwards
+        right_ramp = ramp.transpose(Image.Transpose.ROTATE_90)  # 0 on the left -> 255 on the right
+        to_right = right_ramp.resize((blend, new_h), Image.Resampling.BILINEAR)
+        to_left = to_right.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+
+        layer = Image.new("L", (width, height), 0)
+        if offset_y > 0:
+            layer.paste(up, (offset_x, offset_y))
+        if height - (offset_y + new_h) > 0:
+            layer.paste(down, (offset_x, offset_y + new_h - blend))
+        side = Image.new("L", (width, height), 0)
+        if offset_x > 0:
+            side.paste(to_left, (offset_x, offset_y))
+        if width - (offset_x + new_w) > 0:
+            side.paste(to_right, (offset_x + new_w - blend, offset_y))
+        base_mask = ImageChops.lighter(base_mask, ImageChops.lighter(layer, side))
+
     return base_mask.filter(ImageFilter.GaussianBlur(radius=4))
 
 
-def _pad_image_edge(scaled_im: Any, width: int, height: int, offset_x: int, offset_y: int) -> Any:
+def _pad_image_mirrored(scaled_im: Any, width: int, height: int, offset_x: int, offset_y: int) -> Any:
     """
-    Pads scaled_im into a (width, height) canvas replicating edge pixels using pure PIL.
+    Pads scaled_im into a (width, height) canvas by tiling it in every direction with mirrored neighbours
+    (odd columns flipped horizontally, odd rows flipped vertically, corners both), so lines and colours continue
+    across the original borders for any padding width, then keeps the window that matches the canvas.
+    The new area is only context for the diffusion pass: the mask repaints it.
     """
     from PIL import Image
 
     new_w, new_h = scaled_im.size
+    mirrored = scaled_im.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
     canvas = Image.new("RGB", (width, height))
-    canvas.paste(scaled_im, (offset_x, offset_y))
 
-    # Left & right edge replication
-    if offset_x > 0:
-        left_strip = scaled_im.crop((0, 0, 1, new_h)).resize((offset_x, new_h), Image.Resampling.NEAREST)
-        canvas.paste(left_strip, (0, offset_y))
-    right_pad = width - (offset_x + new_w)
-    if right_pad > 0:
-        right_strip = scaled_im.crop((new_w - 1, 0, new_w, new_h)).resize((right_pad, new_h), Image.Resampling.NEAREST)
-        canvas.paste(right_strip, (offset_x + new_w, offset_y))
-
-    # Top & bottom edge replication (across full width)
-    if offset_y > 0:
-        top_strip = canvas.crop((0, offset_y, width, offset_y + 1)).resize((width, offset_y), Image.Resampling.NEAREST)
-        canvas.paste(top_strip, (0, 0))
-    bottom_pad = height - (offset_y + new_h)
-    if bottom_pad > 0:
-        bottom_strip = canvas.crop((0, offset_y + new_h - 1, width, offset_y + new_h)).resize((width, bottom_pad), Image.Resampling.NEAREST)
-        canvas.paste(bottom_strip, (0, offset_y + new_h))
-
+    cols_before = -(-offset_x // new_w)
+    cols_after = -(-(width - offset_x - new_w) // new_w)
+    rows_before = -(-offset_y // new_h)
+    rows_after = -(-(height - offset_y - new_h) // new_h)
+    for row in range(-max(0, rows_before), 1 + max(0, rows_after)):
+        for col in range(-max(0, cols_before), 1 + max(0, cols_after)):
+            tile = mirrored if col % 2 else scaled_im
+            if row % 2:
+                tile = tile.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+            canvas.paste(tile, (offset_x + col * new_w, offset_y + row * new_h))
     return canvas
 
 
@@ -331,7 +359,7 @@ def _prepare_source_image(
                 offset_x = (native_w - new_w) // 2
                 offset_y = (native_h - new_h) // 2
 
-                padded_im = _pad_image_edge(scaled_im, native_w, native_h, offset_x, offset_y)
+                padded_im = _pad_image_mirrored(scaled_im, native_w, native_h, offset_x, offset_y)
                 norm_path = temp_dir / f"{run_prefix}-outpaint.png"
                 padded_im.save(norm_path, format="PNG")
                 out["source_path"] = norm_path.resolve().as_posix()
@@ -442,7 +470,7 @@ def _generate_image(params: Dict[str, Any]) -> Tuple[bool, Optional[str], Option
 
     fit_mode = params.get("fit")
     target_w, target_h = _resolve_target_size(params, fit_mode)
-    denoise_val = float(_opt(params, "denoise", 0.85 if fit_mode == "outpaint" else 0.65))
+    denoise_val = float(_opt(params, "denoise", 0.75 if fit_mode == "outpaint" else 0.65))
     run_prefix, custom_fn = _resolve_run_naming(params)
 
     source_img_path = None

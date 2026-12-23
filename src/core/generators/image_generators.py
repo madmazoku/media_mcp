@@ -164,6 +164,14 @@ class BaseImageGenerator(BaseGenerator):
         return request.run_prefix or f"{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
 
     @staticmethod
+    def _soft_mask_model(wf: Dict[str, Any], model: List[Any], node_id: str) -> List[Any]:
+        """Wraps `model` in Differential Diffusion so a soft (gradient) inpaint/outpaint mask acts as a per-pixel
+        denoise strength: the transition band is repainted gradually and blends with the original instead of
+        leaving a seam. A binary mask behaves as before."""
+        wf[node_id] = {"class_type": "DifferentialDiffusion", "inputs": {"model": model}}
+        return [node_id, 0]
+
+    @staticmethod
     def _chain_loras(
         wf: Dict[str, Any],
         loras: Optional[List[Dict[str, Any]]],
@@ -447,6 +455,14 @@ class SdxlImageGenerator(BaseImageGenerator):
                 if "override_settings" not in payload:
                     payload["override_settings"] = {}
                 payload["override_settings"]["overlay_inpaint"] = False
+                soft = self.settings.get("soft_inpainting", True)
+                if soft:
+                    # A1111 built-in "Soft Inpainting" (extensions-builtin): a gradient mask becomes a per-pixel
+                    # preservation strength, so the transition band blends instead of leaving a seam.
+                    # Args: schedule bias, preservation strength, transition contrast boost, mask influence,
+                    # difference threshold, difference contrast (A1111 defaults unless overridden).
+                    params = self.settings.get("soft_inpainting_params") or [1, 0.5, 4, 0, 0.5, 2]
+                    payload["alwayson_scripts"] = {"Soft Inpainting": {"args": [True, *params]}}
 
         cb = request.progress_callback or _IMAGE_PROGRESS_CALLBACK
         stop_event = threading.Event()
@@ -720,6 +736,7 @@ class Flux1ImageGenerator(BaseImageGenerator):
                     "inputs": {"samples": ["10", 0], "mask": ["12", 0]}
                 }
                 latent_source = ["13", 0]
+                sampler_model = self._soft_mask_model(wf, sampler_model, "900")
         else:
             latent_source = ["6", 0]
             denoise_val = 1.0
@@ -1036,6 +1053,7 @@ class Flux2ImageGenerator(BaseImageGenerator):
                     "inputs": {"samples": ["1008", 0], "mask": ["1012", 0]}
                 }
                 latent_source = ["1013", 0]
+                wf["1006"]["inputs"]["model"] = self._soft_mask_model(wf, guider_model, "1900")
         else:
             latent_source = ["1007", 0]
             sigmas_source = ["1024", 0]
@@ -1234,6 +1252,7 @@ class SdxlComfyImageGenerator(BaseImageGenerator):
                 wf["12"] = {"class_type": "LoadImageMask", "inputs": {"image": uploaded_mask, "channel": "red"}}
                 wf["14"] = {"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["11", 0], "mask": ["12", 0]}}
                 latent_input = ["14", 0]
+                cur_model = self._soft_mask_model(wf, cur_model, "900")
         else:
             wf["6"] = {"class_type": "EmptyLatentImage", "inputs": {"batch_size": 1, "height": height, "width": width}}
             latent_input = ["6", 0]
@@ -1481,6 +1500,7 @@ class Krea2ImageGenerator(BaseImageGenerator):
         }
 
         denoise = 1.0
+        sampler_model = ["6", 0]
         if request.is_img2img:
             uploaded_name = self._upload_input(request.image_path, run_prefix, "input", "Source image")
             wf["10"] = {"class_type": "LoadImage", "inputs": {"image": uploaded_name}}
@@ -1493,6 +1513,7 @@ class Krea2ImageGenerator(BaseImageGenerator):
                 wf["12"] = {"class_type": "LoadImageMask", "inputs": {"image": uploaded_mask, "channel": "red"}}
                 wf["14"] = {"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["11", 0], "mask": ["12", 0]}}
                 latent_input = ["14", 0]
+                sampler_model = self._soft_mask_model(wf, sampler_model, "900")
         else:
             wf["10"] = {"class_type": "EmptyLatentImage", "inputs": {"batch_size": 1, "height": height, "width": width}}
             latent_input = ["10", 0]
@@ -1500,7 +1521,7 @@ class Krea2ImageGenerator(BaseImageGenerator):
         wf["7"] = {
             "class_type": "KSampler",
             "inputs": {
-                "model": ["6", 0],
+                "model": sampler_model,
                 "positive": ["4", 0],
                 "negative": ["5", 0],
                 "latent_image": latent_input,
