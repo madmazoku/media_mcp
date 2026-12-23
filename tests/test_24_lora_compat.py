@@ -111,6 +111,14 @@ class SdxlSubfamilyTests(unittest.TestCase):
         self.assertEqual(sub({"__metadata__": {"ss_tag_frequency": '{"x": {"score_9": 4}}'}}, "a.safetensors"), "pony")
         self.assertEqual(sub({"__metadata__": {"ss_sd_model_name": "illustriousXL_v01.safetensors"}}, "a.safetensors"), "illustrious")
 
+    def test_content_beats_file_name(self):
+        from core.lora_compat import lora_sdxl_subfamily as lsub, model_sdxl_subfamily as msub
+        tags = {"__metadata__": {"ss_tag_frequency": '{"x": {"score_9": 4}}'}}
+        self.assertEqual(lsub(tags, "Style_Illustrious.safetensors"), "pony")
+        self.assertEqual(lsub({"__metadata__": {"ss_sd_model_name": "illustriousXL_v01.safetensors"}}, "pony_name.safetensors"), "illustrious")
+        self.assertEqual(msub("pony\\x.safetensors", {"__metadata__": {"modelspec.title": "Illustrious XL"}}), "illustrious")
+        self.assertEqual(msub("pony\\x.safetensors", {"__metadata__": {}}), "pony")
+
     def test_ponytail_is_not_pony_and_mixed_signals_are_unknown(self):
         from core.lora_compat import lora_sdxl_subfamily as sub
         self.assertIsNone(sub({}, "Deepthroat_PonytailHandle.safetensors"))

@@ -121,7 +121,7 @@ def lora_fits_model(lora_header: Optional[Dict[str, Any]], model_header: Optiona
 
 # --- SDXL sub-families -----------------------------------------------------------------------------------------
 # Pony and Illustrious/NoobAI checkpoints share the SDXL layers, so shapes cannot tell their LoRAs apart. Training
-# metadata, tags and names can. Anything not clearly one of them stays "unknown" and is never filtered out.
+# metadata and tags can; file names and folders are the last resort. Anything not clearly one of them stays "unknown" and is never filtered out.
 
 _PONY_RGX = re.compile(r"pony(?!tail)|pdxl|\(pony\)")
 _ILLUSTRIOUS_RGX = re.compile(r"illustrious|ilxl|noobai|noob[-_ ]?xl|\(illustrious\)|(?:^|[_\-. /])ill(?:$|[_\-. /])")
@@ -132,37 +132,47 @@ def _one_family(found: Set[str]) -> Optional[str]:
     return next(iter(found)) if len(found) == 1 else None
 
 
-def lora_sdxl_subfamily(header: Optional[Dict[str, Any]], filename: str = "") -> Optional[str]:
-    """'pony' / 'illustrious' when the LoRA says so unambiguously (file name, trained-on model name, tag set)."""
-    meta = header.get("__metadata__", {}) if isinstance(header, dict) else {}
-    meta = meta if isinstance(meta, dict) else {}
-    found: Set[str] = set()
-    text_sources = (
-        str(filename or "").replace("\\", "/").lower(),
-        str(meta.get("ss_sd_model_name") or meta.get("sshs_model_name") or "").lower(),
-    )
-    for text in text_sources:
-        if _PONY_RGX.search(text):
-            found.add("pony")
-        if _ILLUSTRIOUS_RGX.search(text):
-            found.add("illustrious")
-    tags = str(meta.get("ss_tag_frequency") or "")
-    if "score_9" in tags:
-        found.add("pony")
-    if _ILLUSTRIOUS_TAG_RGX.search(tags):
-        found.add("illustrious")
-    return _one_family(found)
-
-
-def model_sdxl_subfamily(model_name: str) -> Optional[str]:
-    """'pony' / 'illustrious' from the checkpoint's folder and file name (A1111 titles keep the folder)."""
-    text = str(model_name or "").replace("\\", "/").lower()
+def _classify(text: str) -> Set[str]:
     found: Set[str] = set()
     if _PONY_RGX.search(text):
         found.add("pony")
     if _ILLUSTRIOUS_RGX.search(text):
         found.add("illustrious")
-    return _one_family(found)
+    return found
+
+
+def lora_sdxl_subfamily(header: Optional[Dict[str, Any]], filename: str = "") -> Optional[str]:
+    """'pony' / 'illustrious' when the LoRA says so unambiguously.
+
+    Content first (tag set it was trained on, name of the model it was trained on); the file name / folder is only
+    consulted when the content says nothing. Contradicting signals within one tier give None.
+    """
+    meta = header.get("__metadata__", {}) if isinstance(header, dict) else {}
+    meta = meta if isinstance(meta, dict) else {}
+
+    content = _classify(str(meta.get("ss_sd_model_name") or meta.get("sshs_model_name") or "").lower())
+    tags = str(meta.get("ss_tag_frequency") or "")
+    if "score_9" in tags:
+        content.add("pony")
+    if _ILLUSTRIOUS_TAG_RGX.search(tags):
+        content.add("illustrious")
+    if content:
+        return _one_family(content)
+    return _one_family(_classify(str(filename or "").replace("\\", "/").lower()))
+
+
+def model_sdxl_subfamily(model_name: str, header: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """'pony' / 'illustrious' for a checkpoint: its own metadata first, then (last resort) file name and folder."""
+    meta = header.get("__metadata__", {}) if isinstance(header, dict) else {}
+    meta = meta if isinstance(meta, dict) else {}
+    own = " ".join(
+        str(meta.get(k) or "") for k in ("modelspec.title", "modelspec.architecture", "modelspec.description",
+                                         "ss_sd_model_name", "ss_base_model_version")
+    ).lower()
+    content = _classify(own)
+    if content:
+        return _one_family(content)
+    return _one_family(_classify(str(model_name or "").replace("\\", "/").lower()))
 
 
 def sdxl_subfamilies_conflict(lora_sub: Optional[str], model_sub: Optional[str]) -> bool:

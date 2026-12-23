@@ -387,7 +387,7 @@ def get_loras_for_model(engine: str, model: str, pattern: Optional[str] = None) 
     Extracts trigger words and architecture compatibility from .safetensors headers.
     Compatibility with the concrete model is decided first by comparing LoRA layer shapes with the model's layers
     (lora_compat); when that cannot be decided the engine's family/metadata heuristics apply. For SDXL engines a LoRA
-    that clearly belongs to Pony is dropped for an Illustrious model and vice versa (names, trained-on model, tags).
+    that clearly belongs to Pony is dropped for an Illustrious model and vice versa (training tags and trained-on model first, file names last).
     If 'pattern' is provided, filters case-insensitively using Python regex against name and triggers.
     """
     from .generators.factory import IMAGE_GENERATOR_REGISTRY, VIDEO_GENERATOR_REGISTRY
@@ -403,7 +403,7 @@ def get_loras_for_model(engine: str, model: str, pattern: Optional[str] = None) 
 
     results = []
     model_header = _resolve_model_header(gen_cls, mod)
-    model_sub = model_sdxl_subfamily(mod) if gen_cls.family == "sdxl" else None
+    model_sub = model_sdxl_subfamily(mod, model_header) if gen_cls.family == "sdxl" else None
     if gen_cls.service == "comfyui":
         try:
             raw_loras = comfy_client.get_loras()
