@@ -15,7 +15,7 @@
         "properties": {
           "name": {
             "type": "string",
-            "description": "LoRA model name without file extension"
+            "description": "LoRA name relative to the LoRA folder (POSIX separators, sub-folders preserved); the .safetensors extension is omitted, other extensions are kept. Pass it unchanged in loras[].name"
           },
           "triggers": {
             "type": "array",

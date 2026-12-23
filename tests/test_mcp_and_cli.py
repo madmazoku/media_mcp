@@ -14,6 +14,7 @@ Covers:
 import sys
 import json
 import subprocess
+import requests
 import tempfile
 import unittest
 from pathlib import Path

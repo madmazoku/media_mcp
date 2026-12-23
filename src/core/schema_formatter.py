@@ -23,8 +23,8 @@ def get_launcher_cmd() -> str:
 
 
 TOOL_DESCRIPTIONS: Dict[str, str] = {
-    "image_generate": "Generate high-quality images via SDXL/Pony (Automatic1111) or FLUX.1/FLUX.2 (ComfyUI) using a unified image_spec dictionary.",
-    "video_generate": "Generate multi-scene or single-block videos asynchronously using Wan 2.2 Fast (wan-fast), Wan 2.2 Full (wan-full), or LTX-Video (ltx) with 5D Latent-Chaining. Synchronously validates and returns run_prefix immediately.",
+    "image_generate": "Generate high-quality images via SDXL/Pony (Automatic1111 or ComfyUI), FLUX.1, FLUX.2 or Krea 2 (ComfyUI) using a unified image_spec dictionary. Supports text-to-image, img2img, inpaint and outpaint.",
+    "video_generate": "Generate multi-scene or single-block videos asynchronously using Wan 2.2 Fast (wan-fast), Wan 2.2 Full (wan-full), LTX-Video (ltx) or HunyuanVideo (hunyuan) with 5D latent-prefix chaining for Wan and last-frame chaining for LTX/Hunyuan. Synchronously validates and returns run_prefix immediately.",
     "media_get_job": "Poll or retrieve the status, progress, and completed video/poster outputs of an asynchronous video generation job by run_prefix. Supports blocking wait.",
     "media_remove_job": "Cancel a queued or active video generation job, or remove completed job metadata from the server registry.",
     "media_get_models": "Inspect installed checkpoint and UNET models across image and video engines. Returns invariant tree structure filtered by type or engine.",
@@ -172,7 +172,7 @@ TOOL_CONSTRAINTS: Dict[str, List[str]] = {
     "video_generate": [
         "Requires either 'scenario_path' or inline 'video' and 'scenes' (or both for overlay merges).",
         "Technical parameters ('engine', 'model', 'steps', 'cfg', 'seed', 'ramp_latents', 'min_cfg', 'weight_dtype') must be placed in root '.image' and '.video' sections.",
-        "Multi-block scenes require sequential duration constraints (prefix_duration + clip_duration < max_video_duration)."
+        "Multi-block scenes require sequential duration constraints (prefix_duration + clip_duration must fit the engine's max_frames at the chosen fps)."
     ],
     "media_get_job": [
         "Parameter 'run_prefix' is REQUIRED.",

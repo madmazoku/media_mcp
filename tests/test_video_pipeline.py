@@ -106,8 +106,8 @@ class TestVideoPipeline(unittest.TestCase):
             self.assertIn("user_lora_high_0", wf_full)
             self.assertIn("user_lora_low_0", wf_full)
 
-    def test_03_ltx_pure_5d_latent_prefix_lock_and_loras(self):
-        """Verify LtxVideoGenerator uses pure 5D LTXVAddLatentGuide + LTXVCropGuides + LTXVAdainLatent and Wan uses Stage1/Stage2 AdaIN."""
+    def test_03_ltx_two_pass_recipe_and_wan_prefix_lock(self):
+        """Verify LtxVideoGenerator builds the two-pass recipe (no latent prefix) and Wan still uses Stage1/Stage2 AdaIN."""
         dummy_prefix = self.tmp_path / "dummy-prefix.latent"
         dummy_prefix.write_bytes(b"mocklatent")
 
@@ -134,75 +134,119 @@ class TestVideoPipeline(unittest.TestCase):
              patch("core.discovery.resolve_wan_model_bundle", return_value=("high_model.safetensors", "low_model.safetensors")):
             ltx_gen = create_video_generator("ltx")
             with patch.object(ltx_gen, "_execute_comfy_workflow", side_effect=fake_exec):
-                ltx_gen.generate(req_prefix)
-                wf = captured_wfs[-1]
+                # 'passes': 2 forbids latent chaining: a prefix latent is refused explicitly
+                ltx_two = create_video_generator("ltx", settings={"passes": 2})
+                self.assertFalse(type(ltx_two).chains_through_latents({"passes": 2}))
+                res_prefix = ltx_two.generate(req_prefix)
+                self.assertFalse(res_prefix.success)
+                self.assertIn("cannot chain through latents", res_prefix.error)
+                # Auto (default): a block with a prefix latent switches to the single-pass workflow
+                self.assertTrue(type(ltx_gen).chains_through_latents({}))
+                self.assertTrue(ltx_gen.generate(req_prefix).success)
+                self.assertNotIn("latent_upsampler", captured_wfs[-1])
+                self.assertIn("ltx_latent_prefix", captured_wfs[-1])
 
-                # Must use LoadLatent + in-canvas LTXLatentPrefixToVideo + LTXVAdainLatent
-                self.assertIn("load_prefix_latent", wf)
-                self.assertEqual(wf["load_prefix_latent"]["class_type"], "LoadLatent")
-                self.assertIn("ltx_latent_prefix", wf)
-                self.assertEqual(wf["ltx_latent_prefix"]["class_type"], "LTXLatentPrefixToVideo")
-                self.assertEqual(wf["ltx_latent_prefix"]["inputs"]["strength"], 1.0)
-                self.assertIn("ltx_adain_latent", wf)
-                self.assertEqual(wf["ltx_adain_latent"]["class_type"], "LTXVAdainLatent")
-                self.assertNotIn("prefix_latent_restore", wf)
-
-                # Distilled LoRA must default to 0.7 in distilled mode (cfg <= 1.5)
-                self.assertAlmostEqual(wf["lora_loader"]["inputs"]["strength_model"], 0.2)
-                self.assertEqual(wf["sampler_select"]["inputs"]["sampler_name"], "euler_ancestral")
-
-                # Verify full guidance mode (cfg > 1.5) uses strength 0.2
-                req_cfg3 = VideoRequest(
-                    prompt="camera pans right",
-                    model="ltx-video-2b-v0.9.5.safetensors",
-                    cfg=1.0,
-                    width=832,
-                    height=480,
-                    fps=24,
-                    num_frames=65,
-                    prefix_frames=17,
-                    prefix_latent_path=dummy_prefix.as_posix(),
-                    run_prefix="20261017-120000-abcdef-s001-b002"
-                )
-                ltx_gen.generate(req_cfg3)
-                wf_cfg3 = captured_wfs[-1]
-                self.assertAlmostEqual(wf_cfg3["lora_loader"]["inputs"]["strength_model"], 0.7)
-                self.assertEqual(wf_cfg3["sampler_select"]["inputs"]["sampler_name"], "euler_ancestral")
-
-                # Must NOT contain the old buggy prefix_latent_decode -> LTXVImgToVideoInplace path
-                self.assertNotIn("prefix_latent_decode", wf)
-                self.assertNotIn("inplace_cond", wf)
-
-                # Guider receives clean conditioning, while Sampler receives in-canvas prefix latent
-                self.assertEqual(wf["guider"]["inputs"]["positive"], ["ltxv_cond", 0])
-                self.assertEqual(wf["guider"]["inputs"]["negative"], ["ltxv_cond", 1])
-                self.assertEqual(wf["sampler"]["inputs"]["latent_image"], ["ltx_latent_prefix", 0])
-                self.assertEqual(wf["scheduler"]["inputs"]["latent"], ["empty_latent", 0])
-                self.assertEqual(wf["vae_decode"]["inputs"]["samples"], ["ltx_adain_latent", 0])
-
-                # Verify LTX 1-frame image mode uses LTXVPreprocess (CRF=33) + LTXVImgToVideoInplace (strength=0.9)
+                # Two-pass recipe (proven in audio_to_video): half-res pass, x2 latent upscale, refinement pass
                 dummy_img = self.tmp_path / "dummy_start.png"
                 dummy_img.write_bytes(b"mockimg")
                 req_img = VideoRequest(
                     prompt="camera orbit",
-                    model="ltx-video-2b-v0.9.5.safetensors",
+                    model="ltx-2.3-22b-dev-fp8.safetensors",
                     image_path=dummy_img.as_posix(),
                     width=832,
-                    height=480,
+                    height=448,
                     fps=24,
-                    num_frames=65,
+                    num_frames=121,
+                    loras=[{"name": "ltx_cinematic", "strength": 0.75}],
                     run_prefix="20261017-120000-abcdef-s001-b001"
                 )
                 with patch("core.comfy_client.upload_file_to_comfy", return_value="uploaded.png"):
                     ltx_gen.generate(req_img)
                 wf_img = captured_wfs[-1]
-                self.assertIn("preprocess_image", wf_img)
+
+                self.assertEqual(wf_img["empty_latent"]["inputs"]["width"], 416)   # pass 1 at half size
+                self.assertEqual(wf_img["empty_latent"]["inputs"]["height"], 224)
+                self.assertEqual(wf_img["empty_latent"]["inputs"]["length"], 121)
+                self.assertEqual(wf_img["empty_audio"]["class_type"], "LTXVEmptyLatentAudio")
                 self.assertEqual(wf_img["preprocess_image"]["class_type"], "LTXVPreprocess")
-                self.assertEqual(wf_img["preprocess_image"]["inputs"]["img_compression"], 25)
-                self.assertIn("ltx_start_guide", wf_img)
-                self.assertEqual(wf_img["ltx_start_guide"]["class_type"], "LTXVAddGuide")
-                self.assertEqual(wf_img["ltx_start_guide"]["inputs"]["strength"], 0.7)
-                self.assertEqual(wf_img["sampler_select"]["inputs"]["sampler_name"], "euler_ancestral")
+                self.assertEqual(wf_img["preprocess_image"]["inputs"]["img_compression"], 33)
+                self.assertEqual(wf_img["start_inplace_1"]["class_type"], "LTXVImgToVideoInplace")
+                self.assertEqual(wf_img["start_inplace_1"]["inputs"]["strength"], 0.9)
+                self.assertEqual(wf_img["start_inplace_1"]["inputs"]["latent"], ["empty_latent", 0])
+                self.assertEqual(wf_img["concat_pass1"]["inputs"]["video_latent"], ["start_inplace_1", 0])
+                self.assertEqual(wf_img["guider_pass1"]["inputs"]["cfg"], 1.0)
+                self.assertEqual(wf_img["sampler_select_pass1"]["inputs"]["sampler_name"], "euler_ancestral")
+                self.assertEqual(wf_img["latent_upsampler"]["class_type"], "LTXVLatentUpsampler")
+                self.assertEqual(wf_img["latent_upsampler"]["inputs"]["samples"], ["crop_guides", 2])
+                self.assertEqual(wf_img["start_inplace_2"]["inputs"]["latent"], ["latent_upsampler", 0])
+                self.assertEqual(wf_img["concat_pass2"]["inputs"]["audio_latent"], ["separate_pass1", 1])
+                self.assertEqual(wf_img["sigmas_pass2"]["inputs"]["sigmas"], "0.909375, 0.725, 0.421875, 0.0")
+                self.assertEqual(wf_img["sampler_select_pass2"]["inputs"]["sampler_name"], "gradient_estimation")
+                self.assertEqual(wf_img["sampler_pass2"]["inputs"]["latent_image"], ["concat_pass2", 0])
+                self.assertEqual(wf_img["separate_pass2"]["inputs"]["av_latent"], ["sampler_pass2", 0])
+                self.assertEqual(wf_img["vae_decode"]["inputs"]["samples"], ["separate_pass2", 0])
+                self.assertNotIn("ltx_latent_prefix", wf_img)
+
+                # Distilled LoRA (0.7) then the user LoRA, shared by both guiders
+                self.assertAlmostEqual(wf_img["lora_loader"]["inputs"]["strength_model"], 0.7)
+                self.assertEqual(wf_img["user_lora_0"]["inputs"]["model"], ["lora_loader", 0])
+                self.assertEqual(wf_img["guider_pass1"]["inputs"]["model"], ["user_lora_0", 0])
+                self.assertEqual(wf_img["guider_pass2"]["inputs"]["model"], ["user_lora_0", 0])
+
+                # Settings override the profile defaults (nothing is fixed in the graph builder)
+                ltx_custom = create_video_generator("ltx", settings={"lora_strength": 0, "guide_strength": 1.0, "refine_sigmas": "0.8, 0.4, 0.0"})
+                with patch.object(ltx_custom, "_execute_comfy_workflow", side_effect=fake_exec), \
+                     patch("core.comfy_client.upload_file_to_comfy", return_value="uploaded.png"):
+                    ltx_custom.generate(req_img)
+                wf_custom = captured_wfs[-1]
+                self.assertNotIn("lora_loader", wf_custom)
+                self.assertEqual(wf_custom["start_inplace_1"]["inputs"]["strength"], 1.0)
+                self.assertEqual(wf_custom["sigmas_pass2"]["inputs"]["sigmas"], "0.8, 0.4, 0.0")
+
+                # Optional end image: guide in pass 1 only, cropped before the refinement pass
+                dummy_end = self.tmp_path / "dummy_end.png"
+                dummy_end.write_bytes(b"mockimg")
+                req_end = VideoRequest(
+                    prompt="camera orbit", model="ltx-2.3-22b-dev-fp8.safetensors", image_path=dummy_img.as_posix(),
+                    end_image_path=dummy_end.as_posix(), width=832, height=448, fps=24, num_frames=121,
+                    run_prefix="20261017-120000-abcdef-s001-b003"
+                )
+                with patch("core.comfy_client.upload_file_to_comfy", return_value="uploaded.png"):
+                    ltx_gen.generate(req_end)
+                wf_end = captured_wfs[-1]
+                self.assertEqual(wf_end["ltx_end_guide"]["class_type"], "LTXVAddGuide")
+                self.assertEqual(wf_end["concat_pass1"]["inputs"]["video_latent"], ["ltx_end_guide", 2])
+                self.assertEqual(wf_end["guider_pass1"]["inputs"]["positive"], ["ltx_end_guide", 0])
+                self.assertEqual(wf_end["guider_pass2"]["inputs"]["positive"], ["crop_guides", 0])
+
+                # Single-pass mode (passes=1): full-res canvas, no upscaler / refinement, latent-prefix chaining
+                ltx_single = create_video_generator("ltx", settings={"passes": 1})
+                self.assertTrue(type(ltx_single).chains_through_latents({"passes": 1}))
+                self.assertTrue(type(ltx_single).chains_through_latents({}))
+                with patch.object(ltx_single, "_execute_comfy_workflow", side_effect=fake_exec), \
+                     patch("core.comfy_client.upload_file_to_comfy", return_value="uploaded.png"):
+                    ltx_single.generate(req_img)
+                    wf_one = captured_wfs[-1]
+                    self.assertEqual(wf_one["empty_latent"]["inputs"]["width"], 832)
+                    self.assertEqual(wf_one["empty_latent"]["inputs"]["height"], 448)
+                    for absent in ("latent_upsampler", "sampler_pass2", "guider_pass2", "ltx_latent_prefix", "ltx_adain_latent"):
+                        self.assertNotIn(absent, wf_one)
+                    self.assertEqual(wf_one["vae_decode"]["inputs"]["samples"], ["crop_guides", 2])
+
+                    # Latent prefix + tail latent: prefix pinned in canvas, AdaIN against the prefix, tail latent saved
+                    req_chain = VideoRequest(
+                        prompt="camera pans right", model="ltx-2.3-22b-dev-fp8.safetensors", width=832, height=448, fps=24,
+                        num_frames=121, prefix_frames=17, prefix_latent_path=dummy_prefix.as_posix(),
+                        save_tail=True, tail_frames=3, run_prefix="20261017-120000-abcdef-s001-b004"
+                    )
+                    ltx_single.generate(req_chain)
+                    wf_chain = captured_wfs[-1]
+                    self.assertEqual(wf_chain["ltx_latent_prefix"]["class_type"], "LTXLatentPrefixToVideo")
+                    self.assertEqual(wf_chain["ltx_latent_prefix"]["inputs"]["latent"], ["empty_latent", 0])
+                    self.assertEqual(wf_chain["ltx_adain_latent"]["class_type"], "LTXVAdainLatent")
+                    self.assertEqual(wf_chain["vae_decode"]["inputs"]["samples"], ["ltx_adain_latent", 0])
+                    self.assertEqual(wf_chain["cut_tail_latent"]["class_type"], "LatentCut")
+                    self.assertEqual(wf_chain["save_tail_latent"]["class_type"], "SaveLatent")
 
             # Also verify WanFast with prefix_latent_path wires Stage 1 and Stage 2 LTXVAdainLatent nodes
             wan_gen = create_video_generator("wan-fast")
@@ -628,8 +672,8 @@ class TestVideoPipeline(unittest.TestCase):
             self.assertIn("ltx_end_guide", wf_ltx)
             self.assertEqual(wf_ltx["ltx_end_guide"]["class_type"], "LTXVAddGuide")
             self.assertEqual(wf_ltx["ltx_end_guide"]["inputs"]["frame_idx"], -1)
-            self.assertIn("ltx_crop_guides", wf_ltx)
-            self.assertEqual(wf_ltx["ltx_crop_guides"]["class_type"], "LTXVCropGuides")
+            self.assertIn("crop_guides", wf_ltx)
+            self.assertEqual(wf_ltx["crop_guides"]["class_type"], "LTXVCropGuides")
 
         # 6. Pre-flight check: runtime references $anchor / $start in scene anchor_image are forbidden
         anchor_ref_scen = {
@@ -732,7 +776,8 @@ class TestVideoPipeline(unittest.TestCase):
 
         with patch("core.image_engine.generate_anchor_frame", side_effect=fake_gen_anchor), \
              patch("core.video_pipeline.create_video_generator") as mock_vg_factory, \
-             patch("core.ffmpeg_engine.concat_videos", return_value="final.mp4"):
+             patch("core.ffmpeg_engine.concat_videos", return_value="final.mp4"), \
+             patch("core.ffmpeg_engine.get_duration", return_value=4.0):
             mock_gen_inst = MagicMock()
             mock_gen_inst.name = "wan-fast"
             mock_gen_inst.temporal_stride = 1
@@ -765,7 +810,7 @@ class TestVideoPipeline(unittest.TestCase):
 
     def test_09_multipliers_post_processing_and_frame_based_limits(self):
         """Verify fps_multiplier (RIFE VFI), size_multiplier (ImageScale Lanczos), and frame-based limits."""
-        from core.generators import snap_to_16, snap_to_32
+        from core.generators import snap_to_16
 
         # 1. Timing validation respecting ENGINE_MAX_FRAMES
         # Wan: max_frames=97.
@@ -923,8 +968,9 @@ class TestVideoPipeline(unittest.TestCase):
         self.assertIn("scale_core", wf_ltx)
         self.assertEqual(wf_ltx["scale_core"]["class_type"], "ImageScale")
         self.assertEqual(wf_ltx["scale_core"]["inputs"]["upscale_method"], "lanczos")
-        expected_w_ltx = snap_to_32(int(round(832 * 1.5)))
-        expected_h_ltx = snap_to_32(int(round(480 * 1.5)))
+        # LTX snaps the requested size to its two-pass stride first, then applies size_multiplier and snaps again.
+        base_w_ltx, base_h_ltx = ltx_gen.snap_dimensions(832, 480)
+        expected_w_ltx, expected_h_ltx = ltx_gen.snap_dimensions(int(round(base_w_ltx * 1.5)), int(round(base_h_ltx * 1.5)))
         self.assertEqual(wf_ltx["scale_core"]["inputs"]["width"], expected_w_ltx)
         self.assertEqual(wf_ltx["scale_core"]["inputs"]["height"], expected_h_ltx)
         self.assertEqual(wf_ltx["create_video"]["inputs"]["fps"], 48)

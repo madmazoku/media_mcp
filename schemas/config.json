@@ -39,6 +39,24 @@
       "default": 7865,
       "description": "SSE HTTP port for unified media_mcp server"
     },
+    "media_mcp_host": {
+      "type": "string",
+      "minLength": 1,
+      "default": "127.0.0.1",
+      "description": "Bind address of the SSE HTTP server. Defaults to loopback; set '0.0.0.0' explicitly (together with 'media_mcp_token') to expose it to the network or to Docker clients"
+    },
+    "media_mcp_token": {
+      "type": "string",
+      "minLength": 8,
+      "description": "Optional bearer token required for the SSE and /messages endpoints ('Authorization: Bearer <token>'). Strongly recommended when media_mcp_host is not loopback"
+    },
+    "media_mcp_allowed_origins": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "uniqueItems": true,
+      "default": [],
+      "description": "Browser Origin values allowed to call the SSE server (CORS). Requests carrying any other Origin are rejected; non-browser clients send no Origin and are unaffected"
+    },
     "ffmpeg_bin": {
       "type": "string",
       "minLength": 1,
@@ -53,7 +71,7 @@
       "type": "number",
       "exclusiveMinimum": 0,
       "default": 10.0,
-      "description": "Maximum single-pass block diffusion duration (prefix_duration + clip_duration) in seconds"
+      "description": "Deprecated and ignored (kept so existing config files stay valid). Block length is limited per engine by its max_frames."
     }
   }
 }

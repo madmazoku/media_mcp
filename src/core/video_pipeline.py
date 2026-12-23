@@ -30,6 +30,7 @@ from .generators import (
     VideoRequest,
     snap_to_16,
     snap_to_32,
+    snap_to_step,
 )
 
 
@@ -65,10 +66,16 @@ def get_pipeline_status() -> Dict[str, Any]:
 _INTERRUPT_REQUESTED = False
 
 
-def request_interrupt():
+def request_interrupt(notify_backend: bool = True):
+    """
+    Flags the active pipeline for cooperative cancellation. When `notify_backend` is True it also posts the
+    ComfyUI interrupt; callers that already sent it (media_interrupt, job cancellation) pass False so
+    /interrupt is dispatched exactly once.
+    """
     global _INTERRUPT_REQUESTED
     _INTERRUPT_REQUESTED = True
-    comfy_client.interrupt()
+    if notify_backend:
+        comfy_client.interrupt()
 
 
 def is_interrupted() -> bool:
@@ -319,15 +326,70 @@ def normalize_scenario_structure(raw_data: Any, request_overrides: Optional[Dict
 
 
 
+def core_latent_count(duration: float, fps: int, stride: int) -> int:
+    """Number of temporal latents covering a block's clip duration (shared by the validator and the runtime)."""
+    return max(1, round(float(duration) * fps / stride))
+
+
+def tail_latent_count(overlap: float, fps: int, stride: int) -> int:
+    """Number of trailing latents saved for chaining into the next block (0 when there is no overlap)."""
+    if not overlap or overlap <= 0:
+        return 0
+    overlap_pixels = max(1, int(round(overlap * fps)))
+    return max(2, math.ceil((overlap_pixels - 1) / stride) + 1)
+
+
+def size_adjustment_warning(engine: str, width: int, height: int) -> Optional[str]:
+    """Engines round the frame to their latent grid (LTX 64 px, others 16 px); tell the caller when that changes the size."""
+    try:
+        stride = int(get_video_generator_class(engine).spatial_stride)
+    except Exception:
+        return None
+    eff_w, eff_h = snap_to_step(width, step=stride, default=width), snap_to_step(height, step=stride, default=height)
+    if (eff_w, eff_h) == (int(width), int(height)):
+        return None
+    return (f"Requested {width}x{height} was rounded down to {eff_w}x{eff_h} "
+            f"({engine} renders on a {stride}-px grid); request a multiple of {stride} to get the exact size.")
+
+
+def frame_budget(mode: str, duration: float, fps: int, stride: int, prefix_latents: int = 0) -> Dict[str, int]:
+    """
+    Frame arithmetic of one diffusion block (the single source of truth for the validator and the runtime):
+      "start"   no previous block to continue: core = stride*k + 1, no prefix
+      "latent"  chaining through tail latents:  prefix = (prefix_latents - 1)*stride + 1, core = stride*k
+      "image"   1-frame I2V chaining:           prefix = 1,                               core = stride*k
+    """
+    if mode not in ("start", "latent", "image"):
+        raise ValueError(f"Unknown frame budget mode: {mode}")
+    k_core = core_latent_count(duration, fps, stride)
+    if mode == "start":
+        prefix, core = 0, stride * k_core + 1
+    elif mode == "latent":
+        prefix, core = (max(1, int(prefix_latents)) - 1) * stride + 1, stride * k_core
+    else:
+        prefix, core = 1, stride * k_core
+    return {"k_core": k_core, "prefix_frames": prefix, "core_frames": core, "num_frames": prefix + core}
+
+
+def block_frame_budget(duration: float, prev_overlap: float, fps: int, stride: int, is_first: bool) -> Dict[str, int]:
+    """Planned budget of a block from the scenario alone (what the validator checks); see frame_budget()."""
+    if is_first:
+        return frame_budget("start", duration, fps, stride)
+    if prev_overlap and prev_overlap > 0:
+        return frame_budget("latent", duration, fps, stride, tail_latent_count(prev_overlap, fps, stride))
+    return frame_budget("image", duration, fps, stride)
+
+
 def collect_scenario_timing_errors(
     scenes: List[Dict[str, Any]],
     default_engine: str = "wan-fast",
-    default_fps: int = 16
+    default_fps: int = 16,
+    video_settings: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     """
     Validates dynamic block merging timing constraints inside each scene (montage):
     1. overlap_duration < clip_duration
-    2. total_frames (prefix_frames + clip_frames) < engine_limit (immutable hardware/architecture frame constant per engine)
+    2. total_frames (prefix_frames + core_frames, computed with the runtime's latent quantization) <= engine max_frames
     Returns a list of human-readable error messages.
     """
     errors: List[str] = []
@@ -343,14 +405,24 @@ def collect_scenario_timing_errors(
                 gen_cls = get_video_generator_class(b_engine)
                 def_fps = gen_cls.default_fps
                 max_frames = gen_cls.max_frames
+                stride = int(gen_cls.temporal_stride)
             except Exception:
                 def_fps = 16
                 max_frames = 97
+                stride = 4
             b_fps = int(blk.get("fps") or sc_fps or default_fps or def_fps)
 
             clip_duration = float(blk.get("duration", 5.0))
             prefix_duration = float(blocks[b_idx - 1].get("overlap") or 0.0) if b_idx > 0 else 0.0
             overlap_duration = float(blk.get("overlap") or 0.0) if b_idx < len(blocks) - 1 else 0.0
+            if prefix_duration > 0 and b_idx > 0:
+                prev_engine = str(blocks[b_idx - 1].get("engine") or sc_engine or default_engine).lower()
+                try:
+                    chain_ok = bool(get_video_generator_class(prev_engine).chains_through_latents(video_settings)) and bool(gen_cls.chains_through_latents(video_settings))
+                except Exception:
+                    chain_ok = True
+                if not chain_ok:
+                    prefix_duration = 0.0  # runtime falls back to 1-frame tail-image chaining
 
             if overlap_duration >= clip_duration:
                 errors.append(
@@ -358,18 +430,19 @@ def collect_scenario_timing_errors(
                     f"clip_duration ({clip_duration}s). Condition 'overlap_duration < clip_duration' is required."
                 )
 
-            clip_frames = max(1, int(round(clip_duration * b_fps)))
-            prefix_frames = int(round(prefix_duration * b_fps)) if prefix_duration > 0 else 0
-            total_frames = prefix_frames + clip_frames
+            budget = block_frame_budget(clip_duration, prefix_duration, b_fps, stride, is_first=(b_idx == 0))
+            clip_frames = budget["core_frames"]
+            prefix_frames = budget["prefix_frames"]
+            total_frames = budget["num_frames"]
             limit_sec = (max_frames - 1) / b_fps
 
-            if total_frames >= max_frames:
+            if total_frames > max_frames:
                 errors.append(
                     f"scene #{s_idx + 1} ('{sc_name}'): block #{b_idx + 1} ('{b_name}'): failed video: Generation window exceeded: "
-                    f"prefix_duration ({prefix_duration}s / {prefix_frames} frames) + clip_duration ({clip_duration}s / {clip_frames} frames) = "
-                    f"{prefix_duration + clip_duration:.2f}s ({total_frames} frames) >= "
+                    f"prefix ({prefix_frames} frames) + clip_duration ({clip_duration}s / {clip_frames} frames) = "
+                    f"{total_frames} frames > "
                     f"engine limit ({limit_sec:.1f}s for engine '{b_engine}') [{max_frames} frames at {b_fps}fps]. "
-                    f"Condition 'prefix_duration + clip_duration < engine limit' is required."
+                    f"Condition 'prefix_frames + core_frames <= max_frames' is required."
                 )
     return errors
 
@@ -557,9 +630,9 @@ def prepare_scenario_pipeline(
     v_model = effective_vid["model"]
     width = int(effective_vid.get("width", 832))
     height = int(effective_vid.get("height", 480))
-    fps = int(effective_vid.get("fps", 16))
+    fps = int(effective_vid.get("fps") or get_video_generator_class(v_engine).default_fps)
 
-    timing_errors = collect_scenario_timing_errors(scenes, default_engine=v_engine, default_fps=fps)
+    timing_errors = collect_scenario_timing_errors(scenes, default_engine=v_engine, default_fps=fps, video_settings=effective_vid)
     ar_errors = collect_scenario_aspect_ratio_errors(scenes, video_width=width, video_height=height)
     combined_errors = timing_errors + ar_errors
     if combined_errors:
@@ -643,6 +716,10 @@ def execute_scenario_pipeline(
 
     all_block_cores: List[str] = []
     pipeline_warnings: List[str] = []
+    size_note = size_adjustment_warning(v_engine, width, height)
+    if size_note:
+        log(f"Warning: {size_note}")
+        pipeline_warnings.append(size_note)
     first_poster_path: Optional[str] = None
     first_anchor_res_meta: Dict[str, Any] = {}
     processed_blocks = 0
@@ -739,6 +816,10 @@ def execute_scenario_pipeline(
 
                         generator = create_video_generator(b_engine_raw, settings=b_settings)
                         stride = int(getattr(generator, "temporal_stride", 4))
+                        latent_chain = bool(generator.chains_through_latents(b_settings))
+                        if overlap > 0 and not latent_chain:
+                            log(f"Warning: {generator.name.upper()} cannot chain through latents; overlap={overlap}s ignored, using 1-frame tail-image chaining.")
+                            overlap = 0.0
 
                         block_prefix = f"{run_prefix}-s{scene_idx:03d}-b{block_idx:03d}"
                         out_core_name = f"{block_prefix}-core.mp4"
@@ -762,8 +843,7 @@ def execute_scenario_pipeline(
                         blk_weight_dtype = blk.get("weight_dtype") or effective_vid.get("weight_dtype")
 
                         if not is_last and overlap > 0:
-                            overlap_pixels = max(1, int(round(overlap * fps)))
-                            k_tail_lat = max(2, math.ceil((overlap_pixels - 1) / stride) + 1)
+                            k_tail_lat = tail_latent_count(overlap, fps, stride)
                             save_tail = True
                             tail_frames = k_tail_lat
                         else:
@@ -774,36 +854,27 @@ def execute_scenario_pipeline(
                         if b_idx == 0:
                             start_img = anchor_img_path
                             pref_latent = None
-                            pref_pixel_frames = 0
-                            k_core = max(1, round(dur * fps / stride))
-                            core_frames = stride * k_core + 1
-                            num_frames = core_frames
-                        elif next_tail_latent and Path(next_tail_latent).is_file():
+                            budget = frame_budget("start", dur, fps, stride)
+                        elif latent_chain and next_tail_latent and Path(next_tail_latent).is_file():
                             start_img = None
                             pref_latent = next_tail_latent
                             k_pref_lat = read_latent_temporal_frames(pref_latent, default=next_tail_latent_count)
                             if k_pref_lat <= 0:
                                 k_pref_lat = max(2, next_tail_latent_count)
                             log(f"Verified prefix latent temporal frames from header: latents={k_pref_lat}")
-                            pref_pixel_frames = (k_pref_lat - 1) * stride + 1
-                            k_core = max(1, round(dur * fps / stride))
-                            core_frames = stride * k_core
-                            num_frames = pref_pixel_frames + core_frames
+                            budget = frame_budget("latent", dur, fps, stride, k_pref_lat)
                         elif next_tail_image and Path(next_tail_image).is_file():
                             start_img = next_tail_image
                             pref_latent = None
-                            k_core = max(1, round(dur * fps / stride))
-                            pref_pixel_frames = 1
-                            core_frames = stride * k_core
-                            num_frames = stride * k_core + 1
-                            log(f"Configuring 1-frame I2V chaining from previous block: {Path(next_tail_image).name} (diffusing {num_frames} frames, slicing core 1..{core_frames})")
+                            budget = frame_budget("image", dur, fps, stride)
+                            log(f"Configuring 1-frame I2V chaining from previous block: {Path(next_tail_image).name} (diffusing {budget['num_frames']} frames, slicing core 1..{budget['core_frames']})")
                         else:
                             start_img = anchor_img_path
                             pref_latent = None
-                            pref_pixel_frames = 0
-                            k_core = max(1, round(dur * fps / stride))
-                            core_frames = stride * k_core + 1
-                            num_frames = core_frames
+                            budget = frame_budget("start", dur, fps, stride)
+                        pref_pixel_frames = budget["prefix_frames"]
+                        core_frames = budget["core_frames"]
+                        num_frames = budget["num_frames"]
 
                         log(f"\n[{scene_name} : {b_name}] Engine: {generator.name.upper()}, Duration: {dur}s, Overlap: {overlap}s")
                         log(f"Quantized frames (stride={stride}): total={num_frames}, prefix={pref_pixel_frames}, core={core_frames}, next_tail_latents={tail_frames}")
@@ -981,8 +1052,12 @@ def execute_scenario_pipeline(
             except Exception as e:
                 log(f"Warning: Failed to copy anchor image to poster: {e}")
         else:
-            poster_path = ffmpeg_engine.extract_poster(final_path, poster_path)
-            poster_path = Path(poster_path).resolve().as_posix()
+            try:
+                poster_path = ffmpeg_engine.extract_poster(final_path, poster_path)
+                poster_path = Path(poster_path).resolve().as_posix()
+            except Exception as p_ex:
+                log(f"Warning: Failed to extract poster frame: {p_ex}")
+                poster_path = ""
 
         result_payload: Dict[str, Any] = {
             "run_prefix": run_prefix,

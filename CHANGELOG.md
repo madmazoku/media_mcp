@@ -6,6 +6,68 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Each release version `0.<N>.0` directly corresponds to task **AI-<N>**.
 
+## [0.20.0] - 2026-12-22 (AI-20)
+
+Review fixes (code review of the whole project). Nothing in this release was executed by the author; run the full test suite before merging.
+
+### Security
+- SSE server binds to `127.0.0.1` by default (new config keys `media_mcp_host`, `media_mcp_token`, `media_mcp_allowed_origins`; `--host=` flag). Optional bearer token, `Origin` allow-list (DNS-rebinding guard), `Content-Type: application/json` enforced (415), 10 MiB body cap, media file serving limited to the artifact directories and an extension allow-list.
+
+### Changed
+- Wan `shift`, the wan-fast distillation LoRA names/strength and the LTX model-file aliases (`unet_fp8`, `unet_bf16`, `unet_sulphur_fp8`, `unet_sulphur_bf16`) moved from inline literals into `resolve_components()`. Defaults are identical; each can be overridden through the video settings.
+
+### Fixed
+- `POST /messages?session_id=<unknown>` answers 404 `Session not found` instead of silently handling the request statelessly.
+- `media_interrupt` reports `interrupted: false` (and says so) when nothing was running, instead of always claiming success.
+- `media_reload_modules` waits for the GPU lock (5 s) and refuses while a generation is running, instead of swapping module objects under a running generator.
+- LTX settings: the pre-0.20 key `text_encoder_proj` is honoured again (the new name `text_encoder_projection` wins when both are set).
+- `video_generate` tool description no longer claims that LTX/Hunyuan cannot chain through latents.
+- Custom ComfyUI nodes: the prefix-fitting code shared by `LTXLatentPrefixToVideo` and `HunyuanLatentPrefixToVideo` lives in `prefix_utils.py` (ComfyUI restart required to load it).
+- Test hygiene: an image-engine test no longer writes a `*-spec.json` into the working directory.
+- LTX prefix-lock ramp no longer collapses to a constant (`torch.linspace(...)[1:-1]`).
+- Hunyuan: `ImageScale` input name, RIFE interpolation node restored, null-safe LoRA parameters.
+- ffmpeg engine: no stdin hangs, timeouts, stderr tail in errors, `get_duration`/`extract_poster` raise instead of returning silent defaults, unique concat list with quote escaping and cleanup; poster failure is non-fatal.
+- ComfyUI client: abandoned prompts are cancelled (targeted `/interrupt` + queue delete), empty-body responses tolerated, disk fallback only when ComfyUI is unresponsive and the file is stable, missing tail latent is refused.
+- Interrupt flag no longer leaks into the next job; `JobManager` refuses to overwrite queued/running jobs and cancels running jobs race-free.
+- HTTP `Range` parsing follows RFC 9110 (suffix ranges), `HEAD` support, per-session response routing, stdout newline normalisation.
+- LoRA names keep subfolders and dots (`media_get_loras` name == `loras[].name`); Wan pair derivation preserves case; missing Wan bundle raises a clear error; safetensors header cache keyed by (path, mtime, size) with working `clear_cache()`.
+- Native resolution keeps the requested aspect ratio (joint clamp + best grid neighbour); JSON `null` options fall back to defaults; backend errors become structured results; passive crop saved into the images directory; paths serialised as POSIX.
+- FLUX.1 / FLUX.2 / Klein / Krea 2 LoRA classification by tensor structure first; name heuristics are token-bounded (`xlabs`, `swan`, `_f16`, `database`).
+- `scenario.json` no longer forbids `loras` for `flux2`; example `mcp_image_generate_img2img.json` has the required `model`.
+- `tests/test_mcp_and_cli.py` was missing `import requests`.
+- LTX overlap seam: `LTXLatentPrefixToVideo` no longer ramps the noise mask after the prefix (it dragged the first new latents toward the empty, gray canvas); `ramp_latents` is a Wan-only CFG ramp. Requires copying/reloading the custom node into ComfyUI.
+- FLUX.2 txt2img uses `EmptyFlux2LatentImage` (128-channel, 1/16 grid) instead of the SD3 latent node, as the official templates do.
+
+- Video timing validator uses the runtime's latent quantization (`core_latent_count` / `tail_latent_count` / `block_frame_budget`), counts the real chain prefix and allows exactly `max_frames`.
+- Hunyuan no longer silently ignores `overlap`: it cannot chain through latents (`supports_latent_prefix = False`), so blocks chain through the tail image; the repeated first frame is sliced off before RIFE/scale.
+- `video_generate` requests accept partial `image` / `video` overlays on top of `scenario_path` (`image_root_overlay` / `video_root_overlay`); the merged scenario is still validated in full.
+- FLUX.2 Klein **base** checkpoints (`base` token in the file name) use the official template settings: `CFGGuider` (cfg 5, empty negative prompt) and 20 `Flux2Scheduler` steps; distilled workflows are unchanged. Values come from the Comfy-Org templates and have not been run against a live ComfyUI.
+
+- **LTX 2.3 rebuilt on the proven two-pass recipe** (same as the `audio_to_video` project): pass 1 at half resolution (`EmptyLTXVLatentVideo` + `LTXVEmptyLatentAudio` joined by `LTXVConcatAVLatent`, `LTXVImgToVideoInplace` 0.9 on the `LTXVPreprocess`-ed start image, distilled LoRA 0.7, cfg 1, 25 steps, `euler_ancestral`), `LTXVLatentUpsampler` x2, start image re-applied, pass 2 with `ManualSigmas` + `gradient_estimation`, then `VAEDecode`. The old single-pass workflow (cfg 3, LoRA 0.2, `LTXVAddGuide` start) produced hatching artifacts and a static background. All recipe values are defaults in `LtxVideoGenerator.resolve_components()` and can be overridden through settings. Final size is a multiple of 64 (832x480 becomes 832x448). Tested on a live server with `ltx-2.3-22b-dev-fp8`, `ltx-2.3-22b-dev`, `sulphur_dev_bf16_model` and `sulphur_dev_model_fp8mixed`.
+- Hunyuan latent chaining (`overlap > 0`): the previous block's tail latent is pinned in the canvas by the new `HunyuanLatentPrefixToVideo` custom node, which also builds the I2V `concat_latent_image`/`concat_mask` conditioning from the prefix latent (no start image, no VAE re-encode; needs a ComfyUI restart to register the node), colours aligned with `LTXVAdainLatent`, the tail latent is cut after the alignment. On master Hunyuan only saved tail latents and never consumed them. The prefix conditions through `concat` plus the Wan sampler hooks (`WanLatentPrefixLock` x0 clamp and CFG ramp, `WanLatentPrefixRestore` colour lock; `ramp_latents`/`min_cfg` apply) (no `noise_mask` pinning: HunyuanVideo has no per-frame timesteps and pinned clean frames turned the whole block into noise). Live result is experimental: colours match (AdaIN) but the first frames after the seam lose detail and pose continuity; the model was trained on a single start frame. Use a small overlap (about 0.1 s) or `overlap: 0` (tail-image chaining) for the best seams.
+- LTX workflow per block (`.video.passes`, unset = auto): a block that takes or saves a tail latent (`overlap > 0`) runs one full-resolution pass with the recipe's pass-1 values, because the latent chain needs full-size latents: the previous tail latent is pinned in the canvas by `LTXLatentPrefixToVideo` (no VAE re-encode), colours are aligned with `LTXVAdainLatent`, the tail latent is saved via `LatentCut` + `SaveLatent`. Every other block runs the two-pass recipe above and chains through the tail image (`overlap: 0`). `passes: 1` forces the single pass, `passes: 2` forces two passes (then `overlap > 0` is ignored with a warning and a prefix latent is refused). Chaining capability is decided per settings (`BaseVideoGenerator.chains_through_latents(settings)`) in the timing validator and the runtime. Both chaining modes exist for every engine; latent chaining is good on Wan and LTX, weak on Hunyuan (see below).
+- LTX model classification: a bare `scale_shift_table` key no longer marks a model as `ltx` (ACE-Step audio checkpoints were listed as LTX); structure markers are `adaln_single`, `patchify_proj` or `transformer_blocks.0.attn1` with `caption_projection`.
+- Scenario `fps` defaults to the engine's native rate (16 Wan, 24 LTX/Hunyuan) instead of a fixed 16; the schema no longer declares a misleading default.
+- Classification is structure-first: a readable header that matches no strategy is reported as `unknown` (not guessed as SDXL); LoRA tensor evidence (SDXL `lora_te*`, FLUX.1/2 hidden size, Krea 2 layouts) decides before metadata and file names for SDXL, SDXL-Comfy and FLUX.1.
+- A1111 checkpoint switching compares names exactly (hash suffix, extension, case and path separators normalised) instead of by substring, so `pony` no longer matches `ponyRealism_v2`.
+- MCP: `ping` is answered, `initialize` reports the real package version (was a hardcoded `2.0.0`).
+- The unenforced `max_video_duration` setting is gone from the code and docs (the schema keeps it as a deprecated, ignored key so existing configs stay valid).
+- SSE server stays quiet when a client drops the connection (`BrokenPipe` / `ConnectionReset` / `ConnectionAborted`) instead of printing a traceback.
+
+### Changed
+- GPU serialization is cross-process: `GpuLock` (thread lock + advisory file lock `.gpu.lock` in the workflows directory); `media_get_status` reports BUSY when another process holds the GPU.
+- Tool descriptions and docs (README, ARCHITECTURE, MODELS_AND_ENGINES) now cover `sdxl-comfy`, `krea2`, `hunyuan`, FLUX tensor ground truth, SSE security and the LoRA naming contract.
+
+### Removed
+- Orphan `schemas/image_spec.json`.
+- Dead helpers: `comfy_client.copy_to_comfy_input`, `tools.TOOL_REGISTRY` and `lora_inspector.read_safetensors_metadata`.
+
+### Tests
+- New: `test_11_ffmpeg_engine`, `test_12_comfy_client`, `test_13_interrupt_and_jobs`, `test_14_sse_server`, `test_15_discovery_names`, `test_16_image_engine_robustness`, `test_17_lora_classification`, `test_18_schema_engine_parity`, `test_19_video_timing`, `test_20_gpu_lock`, `test_21_flux2_klein_base`, `test_22_a1111_checkpoint_match`.
+
+### Known gaps (not addressed)
+`GpuLock` only guards processes sharing the same output directory; Klein 9B base VAE (the official 9B template names `full_encoder_small_decoder.safetensors`) is left at `flux2-vae.safetensors`.
+
 ## [0.19.0] - 2026-12-22 (AI-19)
 
 ### Added

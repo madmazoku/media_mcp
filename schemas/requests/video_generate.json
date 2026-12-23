@@ -25,10 +25,10 @@
       "description": "Human-readable scenario title"
     },
     "image": {
-      "$ref": "scenario.json#/$defs/image_root_config"
+      "$ref": "scenario.json#/$defs/image_root_overlay"
     },
     "video": {
-      "$ref": "scenario.json#/$defs/video_root_config"
+      "$ref": "scenario.json#/$defs/video_root_overlay"
     },
     "scenes": {
       "type": "array",

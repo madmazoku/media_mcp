@@ -137,8 +137,12 @@ class TestDiscoveryAndSafetensorsInspector(unittest.TestCase):
                 "ss_base_model_version": "flux1",
                 "ss_tag_frequency": json.dumps({"dataset": {"hermione granger": 50, "hogwarts uniform": 30}})
             },
+            # FLUX.1: hidden 3072, double blocks 0..18 (real FLUX.1 LoRAs reach block 18)
             "lora_unet_double_blocks_0_img_attn_qkv.lora_down.weight": {
-                "dtype": "F16", "shape": [16, 4096], "data_offsets": [0, 0]
+                "dtype": "F16", "shape": [16, 3072], "data_offsets": [0, 0]
+            },
+            "lora_unet_double_blocks_18_img_attn_qkv.lora_down.weight": {
+                "dtype": "F16", "shape": [16, 3072], "data_offsets": [0, 0]
             }
         })
         sidecar_info = lora_dir / "hermione_flux1.civitai.info"

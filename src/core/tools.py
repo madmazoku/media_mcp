@@ -23,6 +23,7 @@ from . import (
     discovery,
     comfy_client,
     a1111_client,
+    gpu_lock,
 )
 from .job_manager import JOB_MANAGER, JobRecord
 
@@ -34,6 +35,7 @@ def log(msg: str):
 
 TOPOLOGICAL_CORE_MODULES = [
     "core.config",
+    "core.gpu_lock",
     "core.schema_validator",
     "core.lora_inspector",
     "core.comfy_client",
@@ -147,7 +149,8 @@ def reload_core_modules() -> List[str]:
 # Individual Tool Executors & GPU Serialization
 # ---------------------------------------------------------------------------
 
-_GPU_LOCK = threading.Lock()
+_GPU_LOCK = gpu_lock.GpuLock(gpu_lock.default_lock_path)
+RELOAD_LOCK_TIMEOUT_SEC = 5.0
 _VIDEO_JOB_QUEUE: queue.Queue = queue.Queue()
 _VIDEO_WORKER_THREAD: Optional[threading.Thread] = None
 _VIDEO_WORKER_LOCK = threading.Lock()
@@ -156,6 +159,8 @@ _VIDEO_WORKER_LOCK = threading.Lock()
 def execute_image_generate(args: Dict[str, Any], progress_cb: Optional[Callable] = None) -> Dict[str, Any]:
     with _GPU_LOCK:
         from . import image_engine
+        # A stale interrupt (e.g. media_interrupt received while the server was idle) must not abort this new job.
+        comfy_client.reset_interrupt()
         if progress_cb:
             image_engine.set_global_progress_callback(progress_cb)
 
@@ -198,7 +203,10 @@ def _execute_video_job_pipeline(job: JobRecord, prep: Dict[str, Any]):
     """Executes scenario video pipeline and registers completion or failure."""
     from . import video_pipeline
 
-    JOB_MANAGER.mark_started(job.run_prefix)
+    if not JOB_MANAGER.mark_started(job.run_prefix):
+        # Cancelled between the pre-flight snapshot and now: never run a cancelled job on the GPU.
+        log(f"Job '{job.run_prefix}' is no longer queued (cancelled); skipping GPU execution.")
+        return
     try:
         def worker_progress_cb(msg: str, progress: Optional[float] = None, total: Optional[float] = None):
             pct = int((progress / total) * 100) if progress is not None and total else None
@@ -294,6 +302,14 @@ def _video_worker_loop():
             break
         try:
             _run_video_job_worker(job, prep)
+        except BaseException as ex:  # a dying worker must never leave the job 'queued' forever
+            log(f"Video worker crashed on job '{job.run_prefix}': {ex!r}")
+            try:
+                JOB_MANAGER.fail_job(job.run_prefix, f"Worker crashed: {ex}")
+            except Exception:
+                pass
+            if not isinstance(ex, Exception):
+                raise
         finally:
             _VIDEO_JOB_QUEUE.task_done()
 
@@ -481,20 +497,35 @@ def execute_media_get_status(args: Dict[str, Any]) -> Dict[str, Any]:
 
 def execute_media_interrupt(args: Dict[str, Any]) -> Dict[str, Any]:
     from . import video_pipeline
+    # Was anything running at all? (a held GPU lock = a generation in flight, also from another process)
+    pipeline_running = bool(video_pipeline._PIPELINE_STATUS.get("is_running"))
+    if _GPU_LOCK.acquire(blocking=False):
+        _GPU_LOCK.release()
+        gpu_busy = False
+    else:
+        gpu_busy = True
     comfy_client.interrupt()
     a1111_client.interrupt()
-    video_pipeline.request_interrupt()
+    video_pipeline.request_interrupt(notify_backend=False)
     cancelled_job = JOB_MANAGER.cancel_active_job()
     if cancelled_job:
         msg = f"Interrupt signals dispatched; active job '{cancelled_job}' cancelled."
+    elif pipeline_running or gpu_busy:
+        msg = "Interrupt signals dispatched to ComfyUI, A1111 WebUI, and the active generation."
     else:
-        msg = "Interrupt signals dispatched to ComfyUI, A1111 WebUI, and Active Video Pipelines."
+        msg = "Nothing was running; interrupt signals were sent anyway and had no effect."
     log(msg)
-    return {"interrupted": True, "message": msg}
+    return {"interrupted": bool(cancelled_job or pipeline_running or gpu_busy), "message": msg}
 
 
 def execute_media_reload_modules(args: Dict[str, Any]) -> Dict[str, Any]:
-    reloaded = reload_core_modules()
+    # Reloading swaps module objects under running generators: only do it while the GPU is idle
+    if not _GPU_LOCK.acquire(blocking=True, timeout=RELOAD_LOCK_TIMEOUT_SEC):
+        raise RuntimeError("Cannot reload modules while a generation is running; wait for it to finish or call media_interrupt.")
+    try:
+        reloaded = reload_core_modules()
+    finally:
+        _GPU_LOCK.release()
     msg = f"Hot-reloaded {len(reloaded)} core modules in topological order:\n" + "\n".join(f"- {m}" for m in reloaded)
     log(msg)
     return {
@@ -536,13 +567,13 @@ class CoreTool:
 CORE_TOOLS: Dict[str, CoreTool] = {
     "image_generate": CoreTool(
         name="image_generate",
-        description="Generate high-quality images via SDXL/Pony (Automatic1111) or FLUX.1/FLUX.2 (ComfyUI) using a unified image_spec dictionary.",
+        description="Generate high-quality images via SDXL/Pony (Automatic1111 or ComfyUI), FLUX.1, FLUX.2 or Krea 2 (ComfyUI) using a unified image_spec dictionary. Supports text-to-image, img2img, inpaint and outpaint.",
         handler=execute_image_generate,
         takes_progress=True,
     ),
     "video_generate": CoreTool(
         name="video_generate",
-        description="Generate multi-scene or single-block videos asynchronously using Wan 2.2 Fast (wan-fast), Wan 2.2 Full (wan-full), or LTX-Video (ltx) with 5D Latent-Chaining. Synchronously validates and returns run_prefix immediately.",
+        description="Generate multi-scene or single-block videos asynchronously using Wan 2.2 Fast (wan-fast), Wan 2.2 Full (wan-full), LTX-Video (ltx) or HunyuanVideo (hunyuan) with both chaining modes: latent-prefix chaining (overlap > 0; good on Wan and LTX, weak on Hunyuan) and last-frame chaining (overlap = 0). Synchronously validates and returns run_prefix immediately.",
         handler=execute_video_generate,
     ),
     "media_get_job": CoreTool(
@@ -588,7 +619,6 @@ CORE_TOOLS: Dict[str, CoreTool] = {
 }
 
 CANONICAL_TOOLS = list(CORE_TOOLS.keys())
-TOOL_REGISTRY = {t.name: t.handler for t in CORE_TOOLS.values()}
 
 
 def get_tools_list() -> List[Dict[str, Any]]:

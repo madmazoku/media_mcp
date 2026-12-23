@@ -128,13 +128,106 @@
         {
           "if": {
             "properties": {
-              "engine": { "const": "flux2" }
+              "engine": { "const": "krea2" }
             },
             "required": ["engine"]
           },
           "then": {
             "not": {
-              "required": ["loras"]
+              "required": ["guidance"]
+            }
+          }
+        }
+      ]
+    },
+    "image_root_overlay": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "engine": {
+          "type": "string",
+          "enum": ["sdxl", "sdxl-comfy", "flux1", "flux2", "krea2"],
+          "description": "Anchor image generation engine"
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Model filename or identifier"
+        },
+        "prompt": {
+          "type": "string",
+          "description": "Base visual prompt inherited by scene anchor frames"
+        },
+        "negative_prompt": {
+          "type": "string",
+          "description": "Negative prompt (SDXL only)"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 64,
+          "multipleOf": 16
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 64,
+          "multipleOf": 16
+        },
+        "steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 150
+        },
+        "cfg": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 30.0
+        },
+        "guidance": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 30.0
+        },
+        "denoise": {
+          "type": "number",
+          "minimum": 0.05,
+          "maximum": 1.0,
+          "default": 0.65,
+          "description": "Default img2img denoising strength for anchor frames"
+        },
+        "sampler": {
+          "type": "string",
+          "minLength": 1
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": -1
+        },
+        "fit": {
+          "type": "string",
+          "enum": ["crop", "outpaint"],
+          "description": "Fitting strategy when adapting anchor image_path to target scenario resolution ('crop' or 'outpaint')"
+        },
+        "loras": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/lora_item"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "engine": { "enum": ["flux1", "flux2"] }
+            },
+            "required": ["engine"]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                { "required": ["negative_prompt"] },
+                { "required": ["cfg"] }
+              ]
             }
           }
         },
@@ -180,18 +273,20 @@
           "type": "integer",
           "minimum": 64,
           "multipleOf": 16,
-          "default": 832
+          "default": 832,
+          "description": "Frame width in pixels. Engines round down to their latent grid (LTX: multiple of 64, others: 16); the result then reports a warning with the size actually rendered."
         },
         "height": {
           "type": "integer",
           "minimum": 64,
           "multipleOf": 16,
-          "default": 480
+          "default": 480,
+          "description": "Frame height in pixels. Engines round down to their latent grid (LTX: multiple of 64, others: 16); the result then reports a warning with the size actually rendered."
         },
         "fps": {
           "type": "integer",
           "enum": [8, 12, 16, 24, 25, 30, 48, 60],
-          "default": 16
+          "description": "Output frame rate. When omitted, the engine's native rate is used (16 for Wan, 24 for LTX and Hunyuan)."
         },
         "fps_multiplier": {
           "type": "integer",
@@ -229,12 +324,121 @@
           "enum": ["default", "fp8_e4m3fn", "fp8_e5m2"],
           "description": "UNet weight precision mode"
         },
+        "passes": {
+          "type": "integer",
+          "enum": [1, 2],
+          "description": "LTX only. Unset = auto: blocks with overlap>0 run one full-res pass (latent chaining), other blocks the two-pass recipe (half-res + latent upscale + refine). 1 = single pass everywhere. 2 = two-pass everywhere (overlap>0 is ignored)"
+        },
         "ramp_latents": {
           "type": "integer",
           "minimum": 0,
           "maximum": 20,
           "default": 3,
-          "description": "Number of temporal latents for CFG ramp-up after latent prefix"
+          "description": "Number of temporal latents for CFG ramp-up after latent prefix (Wan and Hunyuan engines; ignored by ltx)"
+        },
+        "min_cfg": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 10.0,
+          "default": 1.0,
+          "description": "Initial CFG scale at prefix boundary during temporal CFG ramp-up"
+        },
+        "loras": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/lora_item"
+          }
+        }
+      }
+    },
+    "video_root_overlay": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "engine": {
+          "type": "string",
+          "enum": ["wan-fast", "wan-full", "ltx", "hunyuan"],
+          "description": "Video generation engine"
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Video model or bundle identifier"
+        },
+        "prompt": {
+          "type": "string",
+          "description": "Base motion prompt inherited by all blocks"
+        },
+        "negative_prompt": {
+          "type": "string",
+          "description": "Base negative prompt inherited by all blocks"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 64,
+          "multipleOf": 16,
+          "default": 832,
+          "description": "Frame width in pixels. Engines round down to their latent grid (LTX: multiple of 64, others: 16); the result then reports a warning with the size actually rendered."
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 64,
+          "multipleOf": 16,
+          "default": 480,
+          "description": "Frame height in pixels. Engines round down to their latent grid (LTX: multiple of 64, others: 16); the result then reports a warning with the size actually rendered."
+        },
+        "fps": {
+          "type": "integer",
+          "enum": [8, 12, 16, 24, 25, 30, 48, 60],
+          "description": "Output frame rate. When omitted, the engine's native rate is used (16 for Wan, 24 for LTX and Hunyuan)."
+        },
+        "fps_multiplier": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "default": 1,
+          "description": "Integer multiplier to increase frame rate via optical flow frame interpolation (e.g. 2 doubles 12fps to 24fps). Preserves original frames."
+        },
+        "size_multiplier": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 4.0,
+          "default": 1.0,
+          "description": "Scale multiplier to upscale video resolution post-diffusion (e.g. 1.5 scales 832x480 to 1248x720). Uses high-quality Lanczos resampling."
+        },
+        "steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "Global video sampling steps"
+        },
+        "cfg": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 30.0,
+          "description": "Global video Classifier-Free Guidance scale"
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": -1,
+          "description": "Global video random seed (-1 for randomized)"
+        },
+        "weight_dtype": {
+          "type": "string",
+          "enum": ["default", "fp8_e4m3fn", "fp8_e5m2"],
+          "description": "UNet weight precision mode"
+        },
+        "passes": {
+          "type": "integer",
+          "enum": [1, 2],
+          "description": "LTX only. Unset = auto: blocks with overlap>0 run one full-res pass (latent chaining), other blocks the two-pass recipe (half-res + latent upscale + refine). 1 = single pass everywhere. 2 = two-pass everywhere (overlap>0 is ignored)"
+        },
+        "ramp_latents": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20,
+          "default": 3,
+          "description": "Number of temporal latents for CFG ramp-up after latent prefix (Wan and Hunyuan engines; ignored by ltx)"
         },
         "min_cfg": {
           "type": "number",
