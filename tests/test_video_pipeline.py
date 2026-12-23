@@ -134,10 +134,17 @@ class TestVideoPipeline(unittest.TestCase):
              patch("core.discovery.resolve_wan_model_bundle", return_value=("high_model.safetensors", "low_model.safetensors")):
             ltx_gen = create_video_generator("ltx")
             with patch.object(ltx_gen, "_execute_comfy_workflow", side_effect=fake_exec):
-                # Two-pass LTX has no latent-prefix chaining (needs 'passes': 1): the request is refused explicitly
-                res_prefix = ltx_gen.generate(req_prefix)
+                # 'passes': 2 forbids latent chaining: a prefix latent is refused explicitly
+                ltx_two = create_video_generator("ltx", settings={"passes": 2})
+                self.assertFalse(type(ltx_two).chains_through_latents({"passes": 2}))
+                res_prefix = ltx_two.generate(req_prefix)
                 self.assertFalse(res_prefix.success)
-                self.assertIn("single-pass", res_prefix.error)
+                self.assertIn("cannot chain through latents", res_prefix.error)
+                # Auto (default): a block with a prefix latent switches to the single-pass workflow
+                self.assertTrue(type(ltx_gen).chains_through_latents({}))
+                self.assertTrue(ltx_gen.generate(req_prefix).success)
+                self.assertNotIn("latent_upsampler", captured_wfs[-1])
+                self.assertIn("ltx_latent_prefix", captured_wfs[-1])
 
                 # Two-pass recipe (proven in audio_to_video): half-res pass, x2 latent upscale, refinement pass
                 dummy_img = self.tmp_path / "dummy_start.png"
@@ -215,7 +222,7 @@ class TestVideoPipeline(unittest.TestCase):
                 # Single-pass mode (passes=1): full-res canvas, no upscaler / refinement, latent-prefix chaining
                 ltx_single = create_video_generator("ltx", settings={"passes": 1})
                 self.assertTrue(type(ltx_single).chains_through_latents({"passes": 1}))
-                self.assertFalse(type(ltx_single).chains_through_latents({}))
+                self.assertTrue(type(ltx_single).chains_through_latents({}))
                 with patch.object(ltx_single, "_execute_comfy_workflow", side_effect=fake_exec), \
                      patch("core.comfy_client.upload_file_to_comfy", return_value="uploaded.png"):
                     ltx_single.generate(req_img)

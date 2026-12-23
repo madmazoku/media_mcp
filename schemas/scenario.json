@@ -325,7 +325,7 @@
         "passes": {
           "type": "integer",
           "enum": [1, 2],
-          "description": "LTX only: 2 (default) = half-res pass + latent upscale + refine pass (no latent chaining, overlap is ignored); 1 = single full-res pass that supports overlap>0 latent chaining"
+          "description": "LTX only. Unset = auto: blocks with overlap>0 run one full-res pass (latent chaining), other blocks the two-pass recipe (half-res + latent upscale + refine). 1 = single pass everywhere. 2 = two-pass everywhere (overlap>0 is ignored)"
         },
         "ramp_latents": {
           "type": "integer",
@@ -427,7 +427,7 @@
         "passes": {
           "type": "integer",
           "enum": [1, 2],
-          "description": "LTX only: 2 (default) = half-res pass + latent upscale + refine pass (no latent chaining, overlap is ignored); 1 = single full-res pass that supports overlap>0 latent chaining"
+          "description": "LTX only. Unset = auto: blocks with overlap>0 run one full-res pass (latent chaining), other blocks the two-pass recipe (half-res + latent upscale + refine). 1 = single pass everywhere. 2 = two-pass everywhere (overlap>0 is ignored)"
         },
         "ramp_latents": {
           "type": "integer",

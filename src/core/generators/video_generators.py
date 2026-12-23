@@ -913,10 +913,11 @@ class LtxVideoGenerator(BaseVideoGenerator):
       upscale LTXVLatentUpsampler x2, start image pinned again (LTXVImgToVideoInplace, strength 0.9);
       pass 2  refinement with explicit sigmas (gradient_estimation), then VAEDecode.
     The start image is fitted, lifted to a long edge and compressed with LTXVPreprocess before pinning.
-    `passes: 1` runs the same recipe as a single full-resolution pass (no upscaler, no refinement); only this mode
-    chains blocks through saved tail latents (overlap > 0): the previous block's tail latent is pinned in the canvas
-    (LTXLatentPrefixToVideo) and the colours are aligned afterwards (LTXVAdainLatent). With `passes: 2` blocks chain
-    through the 1-frame tail image, because the saved tail would have the wrong resolution for the half-size first pass.
+    The workflow is chosen per block (setting `passes`, unset = auto): a block that takes or saves a tail latent
+    (overlap > 0) runs a single full-resolution pass (no upscaler, no refinement), because the latent chain needs
+    full-size latents: the previous tail latent is pinned in the canvas (LTXLatentPrefixToVideo) and the colours are
+    aligned afterwards (LTXVAdainLatent). Every other block runs the two-pass recipe and chains through the 1-frame
+    tail image (overlap = 0). `passes: 2` forbids latent chaining, `passes: 1` forces the single pass everywhere.
     All recipe values are profile defaults in resolve_components() and can be overridden through settings.
     """
 
@@ -957,7 +958,7 @@ class LtxVideoGenerator(BaseVideoGenerator):
             "end_guide_strength": 0.7,
             "img_compression": 33,
             "start_image_longer_edge": 1538,
-            "passes": 2,
+            "passes": None,  # None = auto (single pass only for blocks that chain through latents)
         }
         if settings:
             for k in list(comps):
@@ -967,7 +968,7 @@ class LtxVideoGenerator(BaseVideoGenerator):
 
     @classmethod
     def chains_through_latents(cls, settings: Optional[Dict[str, Any]] = None) -> bool:
-        return int(cls.resolve_components("", settings=settings)["passes"]) == 1
+        return cls.resolve_components("", settings=settings)["passes"] != 2
 
     @classmethod
     def matches_model(cls, header: Dict[str, Any], filename: str = "") -> bool:
@@ -1026,13 +1027,15 @@ class LtxVideoGenerator(BaseVideoGenerator):
         cfg = float(request.cfg if request.cfg is not None else comps["cfg"])
         num_frames = request.num_frames
 
-        single_pass = int(comps["passes"]) == 1
         has_prefix_latent = bool(request.prefix_latent_path and Path(str(request.prefix_latent_path)).is_file())
-        if request.prefix_latent_path and not single_pass:
+        passes = comps["passes"]
+        chains_latents = bool(request.prefix_latent_path) or bool(request.save_tail and request.tail_frames > 0)
+        if request.prefix_latent_path and passes is not None and int(passes) == 2:
             return GenerationResult(
                 success=False,
-                error="LTX chains through latents only in single-pass mode (set 'passes': 1); the two-pass recipe chains through the tail image (overlap = 0)."
+                error="LTX with 'passes': 2 cannot chain through latents; remove 'passes' (auto) or set 1, or chain through the tail image (overlap = 0)."
             )
+        single_pass = int(passes) == 1 if passes is not None else chains_latents
 
         if request.out_video_name:
             out_video_name = request.out_video_name
