@@ -164,6 +164,14 @@ class BaseImageGenerator(BaseGenerator):
         return request.run_prefix or f"{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
 
     @staticmethod
+    def _soft_mask_model(wf: Dict[str, Any], model: List[Any], node_id: str) -> List[Any]:
+        """Wraps `model` in Differential Diffusion so a soft (gradient) inpaint/outpaint mask acts as a per-pixel
+        denoise strength: the transition band is repainted gradually and blends with the original instead of
+        leaving a seam. A binary mask behaves as before."""
+        wf[node_id] = {"class_type": "DifferentialDiffusion", "inputs": {"model": model}}
+        return [node_id, 0]
+
+    @staticmethod
     def _chain_loras(
         wf: Dict[str, Any],
         loras: Optional[List[Dict[str, Any]]],
@@ -720,6 +728,7 @@ class Flux1ImageGenerator(BaseImageGenerator):
                     "inputs": {"samples": ["10", 0], "mask": ["12", 0]}
                 }
                 latent_source = ["13", 0]
+                sampler_model = self._soft_mask_model(wf, sampler_model, "900")
         else:
             latent_source = ["6", 0]
             denoise_val = 1.0

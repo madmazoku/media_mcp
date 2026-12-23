@@ -11,6 +11,8 @@ Each release version `0.<N>.0` directly corresponds to task **AI-<N>**.
 Outpaint (`fit: "outpaint"`) hides the seam between the original and the new area on every engine.
 
 ### Changed
+- Default `denoise` for outpaint is 0.75 instead of 0.85: with mirrored context 0.85 repaints the strip into a different lighting, while 0.65 and lower lets the mirrored copy show through (checked on flux1 and sdxl).
+- FLUX.1 inpaint/outpaint wraps the model in ComfyUI `DifferentialDiffusion`, so the soft mask edge acts as a gradual denoise strength and the repainted area blends into the original instead of ending in a visible vertical edge.
 - The new area is filled by tiling the original with mirrored neighbours (horizontal, vertical and diagonal flips) instead of stretching the edge row/column, so lines and colours continue across the border for any padding width. The area is only context: the mask still repaints it.
 - The repaint mask reaches back into the original on every extended side with a linear ramp (255 -> 0) instead of a hard 4 px edge; sides that were not extended are untouched. New config key `outpaint_blend_percent` (default 6, max 25, `0` restores the strict edge) sets the ramp width as a share of the original's shorter side.
 

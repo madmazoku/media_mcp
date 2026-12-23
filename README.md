@@ -170,7 +170,7 @@ media_mcp/
     - `mask_path` *(string, опционально)*: путь к полутоновой маске инпейнтинга (1.0/белый = перегенерация, 0.0/чёрный = сохранение исходника).
     - Если у клиента нет общего диска с сервером, файл сначала загружают: `PUT /upload/<имя.png>` с `Authorization: Bearer …` и `Content-Type: application/octet-stream` (сырые байты, без base64) кладёт файл в `temp/uploads` сервера (принимаются только PNG/JPEG/WEBP, которые открываются как картинка; файлы очищаются вместе с остальной папкой `temp`, см. `temp_retention_hours`) и возвращает `{"path": ...}`; этот путь подходит для любого поля `*_path`.
     - `fit` *(`"crop"` | `"outpaint"`, опционально)*: стратегия подгонки при изменении пропорций исходника.
-    - `denoise` *(number, 0.05..1.0, по умолчанию 0.65, для outpaint 0.85)*.
+    - `denoise` *(number, 0.05..1.0, по умолчанию 0.65, для outpaint 0.75)*.
   - Сохраняет разрешённую спецификацию в `workflows/{run_prefix}-spec.json` и возвращает `run_prefix`, `image_path`, `spec_path`, `width`, `height`, `native_width`, `native_height` и опциональный массив `warnings`.
 - **`video_generate`** (`schemas/requests/video_generate.json`):
   - Асинхронный запуск генерации: выполняет предварительную синхронную валидацию, сохраняет сценарий в `workflows/{run_prefix}-spec.json`, регистрирует задачу в очереди сервера и мгновенно возвращает `{"run_prefix": "...", "status": "queued", "spec_path": "..."}`.

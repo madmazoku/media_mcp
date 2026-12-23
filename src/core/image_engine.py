@@ -470,7 +470,7 @@ def _generate_image(params: Dict[str, Any]) -> Tuple[bool, Optional[str], Option
 
     fit_mode = params.get("fit")
     target_w, target_h = _resolve_target_size(params, fit_mode)
-    denoise_val = float(_opt(params, "denoise", 0.85 if fit_mode == "outpaint" else 0.65))
+    denoise_val = float(_opt(params, "denoise", 0.75 if fit_mode == "outpaint" else 0.65))
     run_prefix, custom_fn = _resolve_run_naming(params)
 
     source_img_path = None

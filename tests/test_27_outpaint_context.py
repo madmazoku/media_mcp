@@ -101,5 +101,19 @@ class OutpaintMaskTests(unittest.TestCase):
         self.assertGreater(mask.getpixel((50, 100)), 250)
 
 
+class SoftMaskModelTests(unittest.TestCase):
+    def test_wraps_model_in_differential_diffusion(self):
+        from core.generators.image_generators import BaseImageGenerator
+
+        wf = {}
+        ref = BaseImageGenerator._soft_mask_model(wf, ["1", 0], "900")
+        self.assertEqual(ref, ["900", 0])
+        self.assertEqual(wf["900"], {"class_type": "DifferentialDiffusion", "inputs": {"model": ["1", 0]}})
+
+    def test_outpaint_default_denoise(self):
+        import inspect
+        self.assertIn('0.75 if fit_mode == "outpaint"', inspect.getsource(image_engine))
+
+
 if __name__ == "__main__":
     unittest.main()
