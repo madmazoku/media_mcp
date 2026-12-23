@@ -6,6 +6,7 @@ Fast safetensors binary header parser (<0.5ms) for extracting model/LoRA archite
 activation trigger words, and 5D latent tensor dimensions without loading weights or requiring torch.
 """
 
+import re
 import os
 import sys
 import json
@@ -247,6 +248,7 @@ def detect_checkpoint_architecture(model_name: str, default: str = "sdxl") -> st
             return strat.family
     if "hunyuan" in m:
         return "hunyuan"
-    if any(x in m for x in ("v1-5", "sd15", "sd_1_5", "1.5")):
+    # a bare "1.5" is not evidence (e.g. "ace_step_1.5", "hunyuanvideo1.5"); require an SD-style token
+    if re.search(r"(v1[-_.]5|sd[-_ ]?1[-_.]?5)", m):
         return "sd15"
     return default

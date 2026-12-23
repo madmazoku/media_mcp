@@ -114,5 +114,49 @@ class ComponentDefaultsTests(unittest.TestCase):
         self.assertEqual(comps["fast_lora_strength"], 0.5)
 
 
+class CheckpointNameFallbackTests(unittest.TestCase):
+    def test_bare_1_5_in_a_name_is_not_sd15(self):
+        from core import lora_inspector as li
+        self.assertEqual(li.detect_checkpoint_architecture("ace_step_1.5_turbo_aio.safetensors", default="unknown"), "unknown")
+
+    def test_real_sd15_names_still_match(self):
+        from core import lora_inspector as li
+        for name in ("v1-5-pruned-emaonly.safetensors", "dreamshaper_sd15.safetensors", "model_sd_1_5.ckpt", "sd1.5-base.safetensors"):
+            with self.subTest(name=name):
+                self.assertEqual(li.detect_checkpoint_architecture(name, default="unknown"), "sd15")
+
+
+class VideoOutputBuilderTests(unittest.TestCase):
+    """Graph snapshot of the shared VFI / rescale / CreateVideo / SaveVideo tail."""
+
+    def _build(self, **kw):
+        gen = LtxVideoGenerator(name="ltx", settings={})
+        wf = {}
+        base = dict(width=832, height=448, fps=24, fps_mult=1, size_mult=1.0, final_fps=24, prefix_str="out")
+        base.update(kw)
+        gen._append_video_output(wf, ["vae_decode", 0], **base)
+        return wf
+
+    def test_plain_output_goes_straight_to_the_video_nodes(self):
+        wf = self._build()
+        self.assertEqual(list(wf), ["create_video", "save_video"])
+        self.assertEqual(wf["create_video"], {"inputs": {"images": ["vae_decode", 0], "fps": 24}, "class_type": "CreateVideo"})
+        self.assertEqual(wf["save_video"]["inputs"], {
+            "video": ["create_video", 0], "filename_prefix": "out", "format": "mp4", "codec": "h264"})
+
+    def test_interpolation_and_upscale_chain_in_order(self):
+        wf = self._build(fps_mult=2, size_mult=2.0, final_fps=48)
+        self.assertEqual(wf["vfi_core"]["inputs"]["frames"], ["vae_decode", 0])
+        self.assertEqual(wf["vfi_core"]["inputs"]["multiplier"], 2)
+        self.assertEqual(wf["scale_core"]["inputs"]["image"], ["vfi_core", 0])
+        self.assertEqual((wf["scale_core"]["inputs"]["width"], wf["scale_core"]["inputs"]["height"]), (1664, 896))
+        self.assertEqual(wf["create_video"]["inputs"], {"images": ["scale_core", 0], "fps": 48})
+
+    def test_downscale_only_when_allowed(self):
+        self.assertNotIn("scale_core", self._build(size_mult=0.5))
+        wf = self._build(size_mult=0.5, allow_downscale=True, snap=lambda w, h: (int(w), int(h)))
+        self.assertEqual((wf["scale_core"]["inputs"]["width"], wf["scale_core"]["inputs"]["height"]), (416, 224))
+
+
 if __name__ == "__main__":
     unittest.main()
