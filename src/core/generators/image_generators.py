@@ -1053,6 +1053,7 @@ class Flux2ImageGenerator(BaseImageGenerator):
                     "inputs": {"samples": ["1008", 0], "mask": ["1012", 0]}
                 }
                 latent_source = ["1013", 0]
+                wf["1006"]["inputs"]["model"] = self._soft_mask_model(wf, guider_model, "1900")
         else:
             latent_source = ["1007", 0]
             sigmas_source = ["1024", 0]
@@ -1251,6 +1252,7 @@ class SdxlComfyImageGenerator(BaseImageGenerator):
                 wf["12"] = {"class_type": "LoadImageMask", "inputs": {"image": uploaded_mask, "channel": "red"}}
                 wf["14"] = {"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["11", 0], "mask": ["12", 0]}}
                 latent_input = ["14", 0]
+                cur_model = self._soft_mask_model(wf, cur_model, "900")
         else:
             wf["6"] = {"class_type": "EmptyLatentImage", "inputs": {"batch_size": 1, "height": height, "width": width}}
             latent_input = ["6", 0]
@@ -1498,6 +1500,7 @@ class Krea2ImageGenerator(BaseImageGenerator):
         }
 
         denoise = 1.0
+        sampler_model = ["6", 0]
         if request.is_img2img:
             uploaded_name = self._upload_input(request.image_path, run_prefix, "input", "Source image")
             wf["10"] = {"class_type": "LoadImage", "inputs": {"image": uploaded_name}}
@@ -1510,6 +1513,7 @@ class Krea2ImageGenerator(BaseImageGenerator):
                 wf["12"] = {"class_type": "LoadImageMask", "inputs": {"image": uploaded_mask, "channel": "red"}}
                 wf["14"] = {"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["11", 0], "mask": ["12", 0]}}
                 latent_input = ["14", 0]
+                sampler_model = self._soft_mask_model(wf, sampler_model, "900")
         else:
             wf["10"] = {"class_type": "EmptyLatentImage", "inputs": {"batch_size": 1, "height": height, "width": width}}
             latent_input = ["10", 0]
@@ -1517,7 +1521,7 @@ class Krea2ImageGenerator(BaseImageGenerator):
         wf["7"] = {
             "class_type": "KSampler",
             "inputs": {
-                "model": ["6", 0],
+                "model": sampler_model,
                 "positive": ["4", 0],
                 "negative": ["5", 0],
                 "latent_image": latent_input,
