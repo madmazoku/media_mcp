@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Each release version `0.<N>.0` directly corresponds to task **AI-<N>**.
 
+## [0.21.0] - 2026-12-23 (AI-21)
+
+Review fixes, part 2: de-duplication of the video and image generators, plus a checkpoint name fix. No tool or schema changes.
+
+### Refactored
+- Wan, LTX and Hunyuan share one `_append_video_output` (RIFE VFI, rescale, CreateVideo, SaveVideo) instead of three copies; graphs are unchanged (snapshot tests added).
+- `image_engine.generate_image` split into small helpers (size/fit validation, run naming, mask loading, source normalisation, spec writing); behaviour and error messages are unchanged.
+- Flux1, Flux2, SDXL-Comfy and Krea 2 generators share `BaseImageGenerator` helpers (`_chain_loras`, `_upload_input`, `_submit_and_save`, `_result_metadata`) instead of four copies of the LoRA chain, upload, queue/download/save and metadata code. Queue/execution/missing-image errors now use one wording across these engines.
+- Checkpoint name fallback no longer takes any "1.5" in a file name for SD 1.5 (`ace_step_1.5...` was reported as `sd15`); real SD 1.5 name patterns still match. Verified against every model header under `ComfyUI/models`: structure alone classifies all of them as before.
+
 ## [0.20.0] - 2026-12-22 (AI-20)
 
 Review fixes (code review of the whole project). Nothing in this release was executed by the author; run the full test suite before merging.
@@ -15,12 +25,6 @@ Review fixes (code review of the whole project). Nothing in this release was exe
 
 ### Changed
 - Wan `shift`, the wan-fast distillation LoRA names/strength and the LTX model-file aliases (`unet_fp8`, `unet_bf16`, `unet_sulphur_fp8`, `unet_sulphur_bf16`) moved from inline literals into `resolve_components()`. Defaults are identical; each can be overridden through the video settings.
-
-### Refactored
-- Wan, LTX and Hunyuan share one `_append_video_output` (RIFE VFI, rescale, CreateVideo, SaveVideo) instead of three copies; graphs are unchanged (snapshot tests added).
-- `image_engine.generate_image` split into small helpers (size/fit validation, run naming, mask loading, source normalisation, spec writing); behaviour and error messages are unchanged.
-- Flux1, Flux2, SDXL-Comfy and Krea 2 generators share `BaseImageGenerator` helpers (`_chain_loras`, `_upload_input`, `_submit_and_save`, `_result_metadata`) instead of four copies of the LoRA chain, upload, queue/download/save and metadata code. Queue/execution/missing-image errors now use one wording across these engines.
-- Checkpoint name fallback no longer takes any "1.5" in a file name for SD 1.5 (`ace_step_1.5...` was reported as `sd15`); real SD 1.5 name patterns still match. Verified against every model header under `ComfyUI/models`: structure alone classifies all of them as before.
 
 ### Fixed
 - `POST /messages?session_id=<unknown>` answers 404 `Session not found` instead of silently handling the request statelessly.
