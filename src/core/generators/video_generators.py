@@ -1621,7 +1621,7 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
         }
         if has_prefix_latent:
             # The block starts from the previous block's tail latent pinned in the canvas (no VAE re-encode)
-            log(f"Configuring IN-CANVAS LATENT PREFIX for Hunyuan (HunyuanLatentPrefixToVideo + LTXVAdainLatent): {prefix_latent_name}")
+            log(f"Configuring IN-CANVAS LATENT PREFIX for Hunyuan (HunyuanLatentPrefixToVideo + WanLatentPrefixLock/Restore): {prefix_latent_name}")
             wf["load_prefix_latent"] = {"class_type": "LoadLatent", "inputs": {"latent": prefix_latent_name}}
         else:
             wf.update({
@@ -1665,6 +1665,7 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
             }
         }
 
+        sampler_model = ["model_sampling", 0]
         canvas_latent = ["hunyuan_i2v", 2]
         cond_node = "hunyuan_i2v"
         if has_prefix_latent:
@@ -1681,11 +1682,20 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
             }
             canvas_latent = ["hunyuan_latent_prefix", 2]
             cond_node = "hunyuan_latent_prefix"
+            # Same sampler hooks as Wan (model independent): x0 prediction of the prefix frames is clamped to the pristine
+            # prefix latent, CFG is lowered on the prefix and ramped up after it (no text-guidance shock at the seam)
+            ramp_l = int(getattr(request, "ramp_latents", 3) if getattr(request, "ramp_latents", None) is not None else 3)
+            min_c = float(getattr(request, "min_cfg", 1.0) if getattr(request, "min_cfg", None) is not None else 1.0)
+            wf["hunyuan_prefix_lock"] = {
+                "class_type": "WanLatentPrefixLock",
+                "inputs": {"model": sampler_model, "prefix_latent": ["load_prefix_latent", 0], "ramp_latents": ramp_l, "min_cfg": min_c}
+            }
+            sampler_model = ["hunyuan_prefix_lock", 0]
 
         wf["sampler"] = {
             "class_type": "KSampler",
             "inputs": {
-                "model": ["model_sampling", 0],
+                "model": sampler_model,
                 "positive": [cond_node, 0],
                 "negative": [cond_node, 1],
                 "latent_image": canvas_latent,
@@ -1700,11 +1710,12 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
 
         final_latent = ["sampler", 0]
         if has_prefix_latent:
-            wf["hunyuan_adain_latent"] = {
-                "class_type": "LTXVAdainLatent",
-                "inputs": {"latents": final_latent, "reference": ["load_prefix_latent", 0], "factor": 1.0}
+            # Pristine prefix back in place + AdaIN of the new frames to the prefix statistics (no colour drift)
+            wf["hunyuan_prefix_restore"] = {
+                "class_type": "WanLatentPrefixRestore",
+                "inputs": {"samples": final_latent, "prefix_latent": ["load_prefix_latent", 0]}
             }
-            final_latent = ["hunyuan_adain_latent", 0]
+            final_latent = ["hunyuan_prefix_restore", 0]
 
         wf["vae_decode"] = {
             "class_type": "VAEDecode",

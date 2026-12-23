@@ -303,9 +303,13 @@ class TestHunyuanAndSdxlComfyGenerators(unittest.TestCase):
         self.assertEqual(wf["hunyuan_latent_prefix"]["inputs"]["latent"], ["hunyuan_i2v", 2])
         self.assertEqual(wf["sampler"]["inputs"]["positive"], ["hunyuan_latent_prefix", 0])
         self.assertEqual(wf["sampler"]["inputs"]["latent_image"], ["hunyuan_latent_prefix", 2])
-        self.assertEqual(wf["hunyuan_adain_latent"]["inputs"]["reference"], ["load_prefix_latent", 0])
-        self.assertEqual(wf["vae_decode"]["inputs"]["samples"], ["hunyuan_adain_latent", 0])
-        self.assertEqual(wf["cut_tail_latent"]["inputs"]["samples"], ["hunyuan_adain_latent", 0])
+        self.assertEqual(wf["hunyuan_prefix_lock"]["class_type"], "WanLatentPrefixLock")
+        self.assertEqual(wf["hunyuan_prefix_lock"]["inputs"]["model"], ["model_sampling", 0])
+        self.assertEqual(wf["sampler"]["inputs"]["model"], ["hunyuan_prefix_lock", 0])
+        self.assertEqual(wf["hunyuan_prefix_restore"]["class_type"], "WanLatentPrefixRestore")
+        self.assertEqual(wf["hunyuan_prefix_restore"]["inputs"]["prefix_latent"], ["load_prefix_latent", 0])
+        self.assertEqual(wf["vae_decode"]["inputs"]["samples"], ["hunyuan_prefix_restore", 0])
+        self.assertEqual(wf["cut_tail_latent"]["inputs"]["samples"], ["hunyuan_prefix_restore", 0])
         self.assertEqual(wf["slice_core"]["inputs"]["batch_index"], 21)
 
     def test_pipeline_flags_and_validator_latent_overlap_for_hunyuan(self):
