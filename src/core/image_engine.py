@@ -472,11 +472,14 @@ def _generate_image(params: Dict[str, Any]) -> Tuple[bool, Optional[str], Option
         if prepared["passive_image"] is not None:
             log(f"Passive crop adaptation: saving cropped image without diffusion to {custom_fn}")
             out_p = Path(custom_fn) if Path(custom_fn).is_absolute() else (_images_dir() / custom_fn)
-            out_p.parent.mkdir(parents=True, exist_ok=True)
-            final_im = prepared["passive_image"]
-            if (native_w, native_h) != (target_w, target_h):
-                final_im = final_im.resize((target_w, target_h), Image.Resampling.LANCZOS)
-            final_im.save(out_p, format="PNG")
+            try:
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                final_im = prepared["passive_image"]
+                if (native_w, native_h) != (target_w, target_h):
+                    final_im = final_im.resize((target_w, target_h), Image.Resampling.LANCZOS)
+                final_im.save(out_p, format="PNG")
+            except Exception as ex:
+                raise _ImageRequestError(f"Failed to pre-process source image/mask: {ex}")
 
             spec_path = _write_spec(run_prefix, _resolved_spec(
                 params, engine=engine_name, model=model, seed=seed, width=target_w, height=target_h,

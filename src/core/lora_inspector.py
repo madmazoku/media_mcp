@@ -249,6 +249,6 @@ def detect_checkpoint_architecture(model_name: str, default: str = "sdxl") -> st
     if "hunyuan" in m:
         return "hunyuan"
     # a bare "1.5" is not evidence (e.g. "ace_step_1.5", "hunyuanvideo1.5"); require an SD-style token
-    if re.search(r"(v1[-_.]5|sd[-_ ]?1[-_.]?5)", m):
+    if re.search(r"(v1[-_.]5|sd[-_ ]?1[-_.]?5)(?!\d)", m):
         return "sd15"
     return default
