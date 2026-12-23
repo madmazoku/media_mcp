@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Each release version `0.<N>.0` directly corresponds to task **AI-<N>**.
 
+## [0.24.0] - 2026-12-23 (AI-24)
+
+Outpaint (`fit: "outpaint"`) hides the seam between the original and the new area on every engine.
+
+### Changed
+- The new area is filled by tiling the original with mirrored neighbours (horizontal, vertical and diagonal flips) instead of stretching the edge row/column, so lines and colours continue across the border for any padding width. The area is only context: the mask still repaints it.
+- The repaint mask reaches back into the original on every extended side with a linear ramp (255 -> 0) instead of a hard 4 px edge; sides that were not extended are untouched. New config key `outpaint_blend_percent` (default 6, max 25, `0` restores the strict edge) sets the ramp width as a share of the original's shorter side.
+
 ## [0.23.0] - 2026-12-23 (AI-23)
 
 LoRA compatibility checking against the concrete target model and Pony vs Illustrious separation.

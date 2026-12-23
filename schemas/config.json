@@ -57,6 +57,13 @@
       "default": [],
       "description": "Browser Origin values allowed to call the SSE server (CORS). Requests carrying any other Origin are rejected; non-browser clients send no Origin and are unaffected"
     },
+    "outpaint_blend_percent": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 25,
+      "default": 6,
+      "description": "Outpaint: how far the repaint mask reaches back into the original picture on every extended side, as a percent of its shorter side (soft transition that hides the seam); 0 keeps the original strictly outside the mask"
+    },
     "temp_retention_hours": {
       "type": "integer",
       "minimum": 0,
