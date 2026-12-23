@@ -47,6 +47,9 @@ MEDIA_MCP_HOST: str = "127.0.0.1"
 MEDIA_MCP_TOKEN: str = ""
 MEDIA_MCP_ALLOWED_ORIGINS: tuple = ()
 MEDIA_MCP_MAX_UPLOAD_MB: int = 512
+TEMP_RETENTION_HOURS: int = 24
+_last_temp_cleanup: float = 0.0
+_TEMP_CLEANUP_INTERVAL_SEC = 1800
 FFMPEG_BIN: str = ""
 FFPROBE_BIN: str = ""
 
@@ -56,7 +59,7 @@ def _apply_config(data: Dict[str, Any]) -> None:
     global OUTPUT_IMG_DIR, OUTPUT_VID_DIR, TEMP_DIR, WORKFLOWS_DIR
     global COMFY_DIR, COMFY_INPUT_DIR, COMFY_OUTPUT_DIR
     global MEDIA_MCP_PORT, FFMPEG_BIN, FFPROBE_BIN
-    global MEDIA_MCP_HOST, MEDIA_MCP_TOKEN, MEDIA_MCP_ALLOWED_ORIGINS, MEDIA_MCP_MAX_UPLOAD_MB
+    global MEDIA_MCP_HOST, MEDIA_MCP_TOKEN, MEDIA_MCP_ALLOWED_ORIGINS, MEDIA_MCP_MAX_UPLOAD_MB, TEMP_RETENTION_HOURS
 
     # Validate BEFORE assigning: an invalid file must never leave half-applied (configured-looking) state.
     candidate = dict(data)
@@ -84,6 +87,7 @@ def _apply_config(data: Dict[str, Any]) -> None:
     MEDIA_MCP_HOST = str(cfg_json.get("media_mcp_host", "127.0.0.1"))
     MEDIA_MCP_TOKEN = str(cfg_json.get("media_mcp_token", ""))
     MEDIA_MCP_MAX_UPLOAD_MB = max(1, int(cfg_json.get("media_mcp_max_upload_mb", 512)))
+    TEMP_RETENTION_HOURS = max(0, int(cfg_json.get("temp_retention_hours", 24)))
     MEDIA_MCP_ALLOWED_ORIGINS = tuple(str(o).rstrip("/") for o in cfg_json.get("media_mcp_allowed_origins", []))
 
     # Binaries: explicit config takes precedence, fallback to system PATH via shutil.which
@@ -115,6 +119,51 @@ def get_temp_dir() -> Path:
     t = Path(tempfile.gettempdir()) / "media_mcp"
     t.mkdir(parents=True, exist_ok=True)
     return t
+
+
+def cleanup_temp_dir(max_age_hours: Optional[float] = None, force: bool = False) -> int:
+    """Deletes files older than the retention period from the whole temp folder, then its empty sub-folders.
+
+    Returns the number of removed files. The folder itself is kept; symlinks are never followed. `temp_retention_hours`
+    = 0 disables the cleanup. Without `force` it runs at most every 30 minutes (it is called from several entry points).
+    """
+    import os
+    import time
+    global _last_temp_cleanup
+    hours = TEMP_RETENTION_HOURS if max_age_hours is None else max_age_hours
+    now = time.time()
+    if hours <= 0 or (not force and now - _last_temp_cleanup < _TEMP_CLEANUP_INTERVAL_SEC):
+        return 0
+    _last_temp_cleanup = now
+    root = get_temp_dir()
+    cutoff = now - hours * 3600
+    removed = 0
+    # Folder ages are taken before anything is deleted: removing a file or a sub-folder refreshes its parent's mtime.
+    dir_mtime: Dict[str, float] = {}
+    for dirpath, _dirs, _files in os.walk(root, followlinks=False):
+        try:
+            dir_mtime[dirpath] = os.lstat(dirpath).st_mtime
+        except OSError:
+            pass
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
+        for name in filenames:
+            fp = os.path.join(dirpath, name)
+            try:
+                if os.lstat(fp).st_mtime < cutoff:
+                    os.unlink(fp)
+                    removed += 1
+            except OSError:
+                pass
+        if Path(dirpath) != root:
+            try:
+                # A folder that is empty but young may be one a running job has just created: leave it for now.
+                if dir_mtime.get(dirpath, now) < cutoff:
+                    os.rmdir(dirpath)  # only succeeds when the folder is empty
+            except OSError:
+                pass
+    if removed:
+        sys.stderr.write(f"[config] Temp cleanup: removed {removed} file(s) older than {hours:g} h from {root}\n")
+    return removed
 
 
 def require_configured(context: str = "This operation") -> None:

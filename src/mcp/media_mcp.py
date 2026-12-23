@@ -30,7 +30,6 @@ from core.tools import (
     execute_tool,
     get_tools_list,
     reload_core_modules,
-    purge_stale_files,
 )
 
 
@@ -196,7 +195,6 @@ _IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"
 _VIDEO_TYPES = {".mp4": "video/mp4"}
 _UPLOAD_EXTENSIONS = frozenset(_IMAGE_TYPES)  # only images are accepted, and only if they open as images
 _UPLOAD_CHUNK = 1024 * 1024
-_UPLOAD_MAX_AGE_SEC = 24 * 3600
 _UPLOAD_DRAIN_CAP = 64 * 1024 * 1024  # a rejected upload is read off the socket up to this size so the client sees the reply, not a reset
 _CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
@@ -498,9 +496,9 @@ class MediaSseHandler(BaseHTTPRequestHandler):
             self._reject_upload(413, f"Upload larger than {config.MEDIA_MCP_MAX_UPLOAD_MB} MiB")
             return
 
+        config.cleanup_temp_dir()
         target_dir = config.get_temp_dir() / "uploads"
         target_dir.mkdir(parents=True, exist_ok=True)
-        purge_stale_files(target_dir, _UPLOAD_MAX_AGE_SEC)
         target = target_dir / f"{uuid.uuid4().hex[:8]}-{re.sub(r'[^A-Za-z0-9._-]', '_', name)}"
         received = 0
         try:
@@ -631,6 +629,10 @@ def run_sse_server(host: Optional[str] = None, port: Optional[int] = None):
         )
     server = MediaSseServer((host, port), MediaSseHandler)
     server.daemon_threads = True
+    try:
+        config.cleanup_temp_dir(force=True)
+    except Exception as ex:
+        log(f"Temp cleanup skipped: {ex}")
     log(f"Media MCP Unified SSE Server listening on http://{host}:{port}/sse")
     log(f"For Open-WebUI URL: http://host.docker.internal:{port}/sse")
     try:

@@ -11,7 +11,8 @@ Each release version `0.<N>.0` directly corresponds to task **AI-<N>**.
 File upload into the server, so a remote client without a shared disk can use its own images and masks.
 
 ### Added
-- `PUT /upload/<name>` on the SSE server (Bearer token, `Content-Type: application/octet-stream`, size cap `media_mcp_max_upload_mb`, default 512): stores a raw image in the server's `temp/uploads` after checking that it opens as PNG/JPEG/WEBP, and returns `{"path": ...}`, which any `*_path` argument accepts. Files older than 24 h are purged. Rejected uploads are drained so the client reads the status code.
+- `PUT /upload/<name>` on the SSE server (Bearer token, `Content-Type: application/octet-stream`, size cap `media_mcp_max_upload_mb`, default 512): stores a raw image in the server's `temp/uploads` after checking that it opens as PNG/JPEG/WEBP, and returns `{"path": ...}`, which any `*_path` argument accepts. Rejected uploads are drained so the client reads the status code (this also fixes connection resets on early 401/403 replies).
+- Automatic cleanup of the whole temp folder: files older than `temp_retention_hours` (default 24, `0` disables) are deleted together with the folders they leave empty (the folder itself and young folders stay). It runs at server start, on uploads and on tool calls, at most every 30 minutes.
 
 ## [0.21.0] - 2026-12-23 (AI-21)
 

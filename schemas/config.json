@@ -57,6 +57,12 @@
       "default": [],
       "description": "Browser Origin values allowed to call the SSE server (CORS). Requests carrying any other Origin are rejected; non-browser clients send no Origin and are unaffected"
     },
+    "temp_retention_hours": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 24,
+      "description": "Files in the temp folder older than this many hours are deleted automatically (together with folders left empty); 0 disables the cleanup"
+    },
     "media_mcp_max_upload_mb": {
       "type": "integer",
       "minimum": 1,
