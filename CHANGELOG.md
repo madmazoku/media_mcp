@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Each release version `0.<N>.0` directly corresponds to task **AI-<N>**.
 
+## [0.23.0] - 2026-12-23 (AI-23)
+
+LoRA compatibility checking against the concrete target model and Pony vs Illustrious separation.
+
+### Added
+- Added `src/core/lora_compat.py` to check LoRA layer shapes against the concrete model checkpoint header in `media_get_loras`.
+- `media_get_loras` now separates **Pony** and **Illustrious** LoRAs using content-first detection (trained-on model metadata, tags, and file names last).
+- Added `tests/test_24_lora_compat.py` covering layer-shape compatibility checks and Pony/Illustrious separation.
+
 ## [0.22.0] - 2026-12-23 (AI-22)
 
 File upload into the server, so a remote client without a shared disk can use its own images and masks.

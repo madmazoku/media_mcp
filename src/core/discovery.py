@@ -15,6 +15,7 @@ from typing import Dict, Any, List, Optional, Tuple
 from . import config
 from . import a1111_client
 from . import comfy_client
+from .lora_compat import lora_fits_model, lora_sdxl_subfamily, model_sdxl_subfamily, sdxl_subfamilies_conflict
 from .lora_inspector import (
     read_safetensors_header,
     extract_triggers_from_metadata,
@@ -354,6 +355,26 @@ def get_samplers_for_model(engine: str, model: str) -> List[str]:
     return gen_cls.get_samplers(mod)
 
 
+def _resolve_model_header(gen_cls: Any, model: str) -> Dict[str, Any]:
+    """Safetensors header of the concrete model file (ComfyUI models dir or the path A1111 reports); {} if not found."""
+    if not model:
+        return {}
+    try:
+        if gen_cls.service == "comfyui":
+            path = _locate_comfy_file(model, ("unet", "diffusion_models", "checkpoints"))
+            return read_safetensors_header(path) if path else {}
+        if gen_cls.service == "automatic1111":
+            wanted = a1111_client._checkpoint_key(model)
+            for entry in a1111_client.get_models() or []:
+                names = (entry.get("title"), entry.get("model_name"), entry.get("filename"))
+                if any(n and a1111_client._checkpoint_key(n) == wanted for n in names):
+                    path = entry.get("filename") or ""
+                    return read_safetensors_header(path) if path and Path(path).is_file() else {}
+    except Exception as ex:
+        log(f"Notice: could not read the header of model '{model}': {ex}")
+    return {}
+
+
 def get_loras_for_model(engine: str, model: str, pattern: Optional[str] = None) -> List[Dict[str, Any]]:
     """
     Returns a clean list of compatible LoRA objects for the specified model and engine:
@@ -364,6 +385,9 @@ def get_loras_for_model(engine: str, model: str, pattern: Optional[str] = None) 
       }
     ]
     Extracts trigger words and architecture compatibility from .safetensors headers.
+    Compatibility with the concrete model is decided first by comparing LoRA layer shapes with the model's layers
+    (lora_compat); when that cannot be decided the engine's family/metadata heuristics apply. For SDXL engines a LoRA
+    that clearly belongs to Pony is dropped for an Illustrious model and vice versa (training tags and trained-on model first, file names last).
     If 'pattern' is provided, filters case-insensitively using Python regex against name and triggers.
     """
     from .generators.factory import IMAGE_GENERATOR_REGISTRY, VIDEO_GENERATOR_REGISTRY
@@ -378,6 +402,8 @@ def get_loras_for_model(engine: str, model: str, pattern: Optional[str] = None) 
         raise ValueError(f"Unsupported engine '{engine}' for LoRA discovery.")
 
     results = []
+    model_header = _resolve_model_header(gen_cls, mod)
+    model_sub = model_sdxl_subfamily(mod, model_header) if gen_cls.family == "sdxl" else None
     if gen_cls.service == "comfyui":
         try:
             raw_loras = comfy_client.get_loras()
@@ -393,7 +419,12 @@ def get_loras_for_model(engine: str, model: str, pattern: Optional[str] = None) 
             if not isinstance(meta, dict):
                 meta = {}
 
-            is_match = gen_cls.matches_lora(header=header, meta=meta, filename=full_path or l_name)
+            layer_fit = lora_fits_model(header, model_header)
+            if layer_fit is False:
+                continue
+            if model_sub and sdxl_subfamilies_conflict(lora_sdxl_subfamily(header, full_path or l_name), model_sub):
+                continue
+            is_match = layer_fit is True or gen_cls.matches_lora(header=header, meta=meta, filename=full_path or l_name)
             if not is_match:
                 arch = detect_lora_architecture(meta, filepath=full_path or l_name, header=header)
                 if arch == "unknown" and getattr(gen_cls, "allow_unclassified_loras", False):
@@ -428,7 +459,12 @@ def get_loras_for_model(engine: str, model: str, pattern: Optional[str] = None) 
             else:
                 meta = lora_obj.get("metadata") or {}
 
-            is_match = gen_cls.matches_lora(header=header, meta=meta, filename=l_path or l_name)
+            layer_fit = lora_fits_model(header, model_header)
+            if layer_fit is False:
+                continue
+            if model_sub and sdxl_subfamilies_conflict(lora_sdxl_subfamily(header, l_path or l_name), model_sub):
+                continue
+            is_match = layer_fit is True or gen_cls.matches_lora(header=header, meta=meta, filename=l_path or l_name)
             if not is_match:
                 arch = detect_lora_architecture(meta, filepath=l_path or l_name, header=header)
                 if arch == "unknown" and getattr(gen_cls, "allow_unclassified_loras", False):
