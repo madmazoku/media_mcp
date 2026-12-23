@@ -1673,7 +1673,10 @@ class HunyuanVideoGenerator(BaseVideoGenerator):
                 "class_type": "HunyuanLatentPrefixToVideo",
                 "inputs": {
                     "positive": ["hunyuan_i2v", 0], "negative": ["hunyuan_i2v", 1], "latent": canvas_latent,
-                    "prefix_latent": ["load_prefix_latent", 0], "strength": 1.0
+                    "prefix_latent": ["load_prefix_latent", 0],
+                    # strength 0: no noise_mask pinning. HunyuanVideo has no per-frame timesteps, clean pinned frames at
+                    # high sigma push the rest of the block into pure noise; the prefix conditions through concat only
+                    "strength": 0.0
                 }
             }
             canvas_latent = ["hunyuan_latent_prefix", 2]
